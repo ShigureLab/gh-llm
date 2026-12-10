@@ -173,16 +173,26 @@ gh pr edit <pr> --repo <owner/repo> --add-reviewer '<reviewer1>,<reviewer2>'
 gh pr edit <pr> --repo <owner/repo> --add-assignee '<assignee1>,<assignee2>'
 ```
 
-### Attach an image to a comment or dashboard
+### Upload an image for a comment
 
-For a new PR comment with a local image, `gh pr comment 42 --repo OWNER/REPO --body-file reply.md --attach graph.png` works with a `gh` token that has push access to the repository. When a review thread, issue body, or existing dashboard needs a reusable URL, upload the file first and pass that URL to the normal publisher:
+Use the active GitHub.com user's `gh` token. Choose the upload repository in this order:
+
+1. The repository receiving the PR or issue comment, if `gh api repos/OWNER/REPO --jq .permissions.push` returns `true`.
+2. An existing writable fork of that repository. Use GitHub's fork relationship when checking candidates so renamed forks count.
+3. Any existing writable repository owned by the authenticated user. Find candidates with `gh api --paginate 'user/repos?affiliation=owner&per_page=100' --jq '.[] | select(.permissions.push and (.archived | not) and (.disabled | not)) | .full_name'`.
+
+Choose a fallback whose audience can read the image and is authorized to see it. For a public PR, use a public upload repository. Keep previews and dry runs local.
 
 ```bash
-asset_url=$(gh-llm attachment upload graph.png --repo OWNER/REPO) &&
-  printf '\n![Session cleanup graph](%s)\n' "$asset_url" >> reply.md
+# Set upload_repo to the chosen OWNER/REPO and image to the local PNG path.
+repo_id=$(gh api "repos/$upload_repo" --jq '.id') &&
+  url=$(gh api --method POST https://uploads.github.com/user-attachments/assets \
+    --input "$image" -H 'Content-Type: application/octet-stream' \
+    -f repository_id="$repo_id" -f name="${image##*/}" -f content_type=image/png --jq '.url') &&
+  printf '\n![Review diagram](%s)\n' "$url" >> reply.md
 ```
 
-Use the repository where readers should have access to the attachment. Uploading publishes the file immediately, so keep it local in preview or dry-run mode. Web upload requires the `gh-image` extension and an explicitly provisioned `GH_SESSION_TOKEN` for the same account as `gh`. If the session is missing or expired, ask the operator to provision it through their secret manager. [Installation and authentication](https://github.com/ShigureLab/gh-llm#upload-a-comment-attachment)
+Set `content_type` to match the image (for example, `image/jpeg` for a JPEG). Publish the body to the **original** issue, PR, or dashboard. Reuse the returned URL on retries. Upload creates a GitHub attachment without changing the repository's Git history. An unreferenced URL can return 404 to other readers, so verify visibility after posting. [GitHub attachment visibility](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
 
 ## Read context for the task
 
