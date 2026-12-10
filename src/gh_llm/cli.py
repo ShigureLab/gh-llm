@@ -3,6 +3,7 @@ import shlex
 import sys
 
 from gh_llm import __version__
+from gh_llm.commands.attachment import register_attachment_parser
 from gh_llm.commands.doctor import register_doctor_parser
 from gh_llm.commands.issue import register_issue_parser
 from gh_llm.commands.pr import (
@@ -59,6 +60,7 @@ def _build_parser() -> argparse.ArgumentParser:
     register_pr_parser(subparsers)
     register_issue_parser(subparsers)
     register_repo_parser(subparsers)
+    register_attachment_parser(subparsers)
     register_doctor_parser(subparsers)
 
     return parser

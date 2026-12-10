@@ -211,6 +211,22 @@ gh-llm pr thread-resolve PRRT_xxx --pr 77900 --repo PaddlePaddle/Paddle
 gh-llm pr thread-unresolve PRRT_xxx --pr 77900 --repo PaddlePaddle/Paddle
 ```
 
+### Upload a comment attachment
+
+`gh-llm attachment upload` uploads one local file to a GitHub.com repository and prints its attachment URL on stdout. Use the URL in a Markdown body or pass it to a dashboard publisher. The command does not create or edit a comment.
+
+```bash
+# Once, install the optional uploader.
+gh extension install drogers0/gh-image --pin v1.4.1
+
+# With GH_SESSION_TOKEN supplied by your secret manager:
+gh-llm attachment upload graph.png --repo OWNER/REPO
+```
+
+This command uses the same upload flow as GitHub's web comment editor. It requires an authenticated `gh` user and that user's GitHub web session supplied explicitly through `GH_SESSION_TOKEN`. The command checks both identities before uploading. A service should use its own account and renew its web session when it expires. Leave `--repo` out to use the current checkout's origin. See the [uploader's session configuration](https://github.com/drogers0/gh-image/tree/v1.4.1#session-token-override) and [GitHub's supported file types, size limits and visibility rules](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files).
+
+For a token-only workflow that posts a comment directly, `gh pr comment --attach` requires push access to the target repository. [GitHub CLI attachment documentation](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli)
+
 ### Environment Diagnosis
 
 Verify your setup — `doctor` checks `gh` auth, connectivity, and proxy configuration:
