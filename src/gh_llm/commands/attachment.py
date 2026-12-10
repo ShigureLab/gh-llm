@@ -60,11 +60,9 @@ def cmd_upload(args: Namespace) -> int:
         timeout=180,
     )
     # gh-image prints a Markdown link for images/documents and a bare URL for video.
-    url = reference
-    for prefix in (f"![{path.name}](", f"[{path.name}]("):
-        if reference.startswith(prefix) and reference.endswith(")"):
-            url = reference[len(prefix) : -1]
-            break
+    # GitHub may normalize the filename it returns in the Markdown label.
+    link = re.fullmatch(r"!?\[.*\]\((https://github\.com/user-attachments/[^\s]+)\)", reference, flags=re.DOTALL)
+    url = link[1] if link else reference
     parsed = urlsplit(url)
     if (
         parsed.scheme != "https"

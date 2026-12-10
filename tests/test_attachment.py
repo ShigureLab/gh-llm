@@ -24,7 +24,7 @@ def test_upload_prints_only_url(image, capsys, kind):
     url = "https://github.com/user-attachments/assets/c0e5ba50-383d-4454-9d9d-d033ca3bb49a"
     if kind == "document":
         url = "https://github.com/user-attachments/files/123/notes.pdf"
-    reference = {"image": f"![{image.name}]({url})", "document": f"[{image.name}]({url})", "video": url}[kind]
+    reference = {"image": f"![normalized-name.png]({url})", "document": f"[{image.name}]({url})", "video": url}[kind]
     with patch(
         "subprocess.run",
         side_effect=[subprocess.CompletedProcess([], 0, stdout=value + "\n") for value in ("Bot", "bot", reference)],
