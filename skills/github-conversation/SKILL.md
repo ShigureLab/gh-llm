@@ -173,6 +173,17 @@ gh pr edit <pr> --repo <owner/repo> --add-reviewer '<reviewer1>,<reviewer2>'
 gh pr edit <pr> --repo <owner/repo> --add-assignee '<assignee1>,<assignee2>'
 ```
 
+### Attach an image to a comment or dashboard
+
+For a new PR comment with a local image, `gh pr comment 42 --repo OWNER/REPO --body-file reply.md --attach graph.png` works with a `gh` token that has push access to the repository. When a review thread, issue body, or existing dashboard needs a reusable URL, upload the file first and pass that URL to the normal publisher:
+
+```bash
+asset_url=$(gh-llm attachment upload graph.png --repo OWNER/REPO) &&
+  printf '\n![Session cleanup graph](%s)\n' "$asset_url" >> reply.md
+```
+
+Use the repository where readers should have access to the attachment. Uploading publishes the file immediately, so keep it local in preview or dry-run mode. Web upload requires the `gh-image` extension and an explicitly provisioned `GH_SESSION_TOKEN` for the same account as `gh`. If the session is missing or expired, ask the operator to provision it through their secret manager. [Installation and authentication](https://github.com/ShigureLab/gh-llm#upload-a-comment-attachment)
+
 ## Read context for the task
 
 Gather the evidence needed to support the requested reply or action. Reuse information already read unless it may have changed in a way that affects your conclusion.
