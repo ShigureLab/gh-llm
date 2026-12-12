@@ -262,9 +262,16 @@ class Replay:
             target["timelineItems"] = requested_page(query, params, "timelineItems", self.events, total=total)
         elif "reviewThreads(" in query:
             page = requested_page(query, params, "reviewThreads", self.threads)
-            page["nodes"] = [
-                {**row, "comments": requested_page(query, params, "comments", row["comments"])} for row in page["nodes"]
-            ]
+            aliases = re.findall(r"\b(?:(\w+):)?comments\(", query)
+            nodes = []
+            for row in page["nodes"]:
+                node = row.copy()
+                messages = node.pop("comments")
+                for alias in aliases:
+                    field = f"{alias}:comments" if alias else "comments"
+                    node[alias or "comments"] = requested_page(query, params, field, messages)
+                nodes.append(node)
+            page["nodes"] = nodes
             pr["reviewThreads"] = page
         elif "contexts(" in query:
             rollup = {"contexts": requested_page(query, params, "contexts", checks(self.scene))}
