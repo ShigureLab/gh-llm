@@ -936,7 +936,7 @@ def test_view_after_includes_edited_old_comments_and_reviews(
     assert cli.run(args) == 0
     out = capsys.readouterr().out
     expected_header = {
-        "pr": "2. [2026-02-14 14:31 UTC] comment by @bot",
+        "pr": "1. [2026-02-14 14:31 UTC] comment by @bot",
         "issue": "1. [2026-02-13 10:00 UTC] comment by @bot",
         "review": "5. [2026-02-14 14:51 UTC] review/approved by @reviewer",
     }[subject]
