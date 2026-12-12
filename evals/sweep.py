@@ -107,7 +107,7 @@ def examples() -> Iterator[Example]:
                 f"locate-{key}",
                 f"List unresolved IDs and read the verification and final reply on {path}.",
                 data.scene,
-                (f"{PR} --show threads", f"read {active[0]}"),
+                (f"{PR} --show threads --expand-path {path}",),
                 (path, "tested on ARM", "fixed in 63bd", *active),
                 hidden,
                 legacy_commands=timeline,

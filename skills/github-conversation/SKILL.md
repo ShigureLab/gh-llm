@@ -23,7 +23,7 @@ Use the smallest read that answers the question. Reuse fresh evidence. Commands 
 | Changed lines and existing findings                    | `gh-llm pr review-start --pr N --repo OWNER/REPO --path FILE`              |
 | Delivery status                                        | `gh-llm pr view N --repo OWNER/REPO --show meta,stack,checks,mergeability` |
 
-The overview shows excerpts and the latest eight events. Use `read` for the original argument, intermediate replies and code suggestions. A reply link opens the entire thread. GitHub resolution, an outdated anchor and an author's claim of a fix are separate facts. Add `--json` to `--show threads` for structured rows or `--expand resolved` to include closed discussions.
+The overview shows excerpts and the latest eight events. If the question names a file and asks for open discussions, use `--show threads --expand-path FILE` to get every open ID and the replies on that exact path together. Use `read` for the original argument, intermediate replies and code suggestions. A reply link opens the entire thread. GitHub resolution, an outdated anchor and an author's claim of a fix are separate facts. Add `--json` to `--show threads` for structured rows or `--expand resolved` to include closed discussions.
 
 For refreshes, reuse `fetched_at`. Old posts can reappear with new edits or replies. Follow the printed page command with the same time bounds and page size. Expand relevant hidden material before drawing conclusions. On v0.1 use `pr thread-expand ID --pr N --repo OWNER/REPO` for a known thread. Run `gh-llm doctor` for unclear transport or installation failures.
 

@@ -21,6 +21,7 @@ from gh_llm.commands.options import (
     use_overview,
 )
 from gh_llm.commands.pr_merge import register_merge_parsers
+from gh_llm.commands.read import expand_thread_paths
 from gh_llm.github_api import GitHubClient
 from gh_llm.invocation import display_command_with
 from gh_llm.models import CheckResults, PullRequestDiffPage
@@ -115,6 +116,13 @@ def register_pr_parser(subparsers: Any) -> None:
     add_timeline_window_arguments(view_parser)
     add_auto_collapse_author_argument(view_parser)
     view_parser.add_argument("--json", action="store_true", help="structured output for --show threads alone")
+    view_parser.add_argument(
+        "--expand-path",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="include replies for this exact repository path while keeping all thread IDs (repeatable)",
+    )
     view_parser.set_defaults(handler=cmd_pr_view)
 
     timeline_expand_parser = pr_subparsers.add_parser("timeline-expand", help="expand a specific timeline page")
@@ -372,11 +380,13 @@ def cmd_pr_view(args: Any) -> int:
 
     if args.json and not show.only_threads:
         raise RuntimeError("--json requires --show threads alone")
+    if args.expand_path and (not show.threads or args.json):
+        raise RuntimeError("--expand-path needs a text thread index, use --show threads without --json")
     if show.threads and timeline_window.active and not show.timeline:
         raise RuntimeError("the thread index covers the entire PR, use --show timeline for time filters")
     direct = explicit_ref(args.pr, args.repo) if show.only_threads else None
     meta = None if direct else _resolve_pr_meta(client=client, args=args)
-    thread_index = None
+    thread_lines: list[str] = []
     if show.threads:
         ref = meta.ref if meta else direct
         assert ref
@@ -388,11 +398,24 @@ def cmd_pr_view(args: Any) -> int:
             show_details=expand.details,
             collapse_authors=auto_collapse_authors,
         )
+        if args.json:
+            print(json.dumps(thread_index.to_dict(), ensure_ascii=False))
+            return 0
+        expanded = (
+            expand_thread_paths(
+                ref,
+                thread_index,
+                args.expand_path,
+                show_minimized=expand.minimized,
+                show_details=expand.details,
+                collapse_authors=auto_collapse_authors,
+            )
+            if args.expand_path
+            else None
+        )
+        thread_lines = thread_index.render(standalone=not show.meta, expanded=expanded, paths=tuple(args.expand_path))
         if show.only_threads:
-            if args.json:
-                print(json.dumps(thread_index.to_dict(), ensure_ascii=False))
-            else:
-                print("\n".join(thread_index.render(standalone=True)))
+            print("\n".join(thread_lines))
             return 0
     assert meta
     if show.stack or show.mergeability:
@@ -494,8 +517,7 @@ def cmd_pr_view(args: Any) -> int:
             )
         )
 
-    if thread_index:
-        print_block(thread_index.render(standalone=not show.meta))
+    print_block(thread_lines)
     return 0
 
 

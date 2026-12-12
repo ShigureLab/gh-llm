@@ -91,6 +91,9 @@ gh llm pr view 77938 --repo PaddlePaddle/Paddle
 gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show threads
 gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show threads --json --expand resolved
 
+# Keep all unresolved IDs and read every reply on one known file
+gh-llm pr view 80088 --repo PaddlePaddle/Paddle --show threads --expand-path python/paddle/nn/functional/norm.py
+
 # Read full history in pages or refresh since a previous fetched_at
 gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show timeline,checks
 gh-llm pr timeline-expand 2 --pr 77938 --repo PaddlePaddle/Paddle

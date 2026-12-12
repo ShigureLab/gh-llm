@@ -163,21 +163,30 @@ class ThreadIndex:
     def to_dict(self) -> Node:
         return {"schema": "gh-llm.threads.v1", **asdict(self)}
 
-    def render(self, *, standalone: bool) -> list[str]:
+    def render(
+        self, *, standalone: bool, expanded: dict[str, list[str]] | None = None, paths: tuple[str, ...] = ()
+    ) -> list[str]:
         lines = []
         if standalone:
             lines.append(f"{self.repo}#{self.number} head {self.head} fetched_at {self.fetched_at}")
         lines.append(
             f"## Review threads ({self.unresolved} unresolved / {self.total} total, {len(self.threads)} shown)"
         )
+        if paths:
+            visible = {row.location.path for row in self.threads}
+            lines.extend(f"No shown threads on {path}" for path in dict.fromkeys(paths) if path not in visible)
         for row in self.threads:
+            if expanded and row.id in expanded:
+                header, *body = expanded[row.id]
+                lines.extend([f"#{header}", *body])
+                continue
             status = " [resolved]" if row.resolved else ""
             lines.append(f"- {row.id}{status} {row.location} ({row.comments})")
             if row.root:
                 lines.append(f"  {row.root}")
             if row.latest:
                 lines.append(f"  ↳ {row.latest}")
-        if self.threads:
+        if self.threads and (not expanded or len(expanded) < len(self.threads)):
             lines.append(display_command_with("read <PRRT_id>"))
         return lines
 

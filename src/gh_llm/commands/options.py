@@ -46,7 +46,7 @@ def use_overview(args: Any, window: TimelineWindow) -> bool:
     """An explicit history option selects the full timeline renderer."""
     return not (
         args.show
-        or args.expand
+        or (args.expand and not getattr(args, "expand_path", None))
         or window.active
         or args.page_size is not None
         or getattr(args, "diff_hunk_lines", None) is not None
