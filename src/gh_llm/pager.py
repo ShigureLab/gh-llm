@@ -1,7 +1,7 @@
 import math
 from typing import TYPE_CHECKING
 
-from gh_llm.commands.options import current_timestamp_utc, parse_timeline_window
+from gh_llm.commands.options import current_timestamp_utc
 from gh_llm.models import PageInfo, TimelineContext, TimelinePage, TimelineWindow
 
 if TYPE_CHECKING:
@@ -136,7 +136,7 @@ class TimelinePager:
             diff_hunk_lines=diff_hunk_lines,
             kind=meta.kind,
         )
-        total_count = first_page.total_count
+        total_count = first_page.total_count if first_page.page_info.has_next_page else len(first_page.items)
         total_pages = _page_count(total_count, page_size)
         first_page = _with_absolute_indexes(
             first_page,
@@ -175,6 +175,8 @@ class TimelinePager:
             diff_hunk_lines=diff_hunk_lines,
             kind=meta.kind,
         )
+        if first_page.total_count != last_page.total_count:
+            raise RuntimeError("timeline changed while loading pages; refresh the view")
         last_page = _with_absolute_indexes(
             last_page,
             page=total_pages,
@@ -247,17 +249,8 @@ class TimelinePager:
     ) -> TimelinePage:
         _validate_page(page, context.total_pages)
         if context.timeline_filtered:
-            return self._fetch_filtered_page(
-                meta,
-                context,
-                page,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
-            )
+            # All pages were materialized with this view's expansion flags.
+            return context.filtered_pages[page]
 
         from_start = page - 1
         from_end = context.total_pages - page
@@ -285,57 +278,6 @@ class TimelinePager:
             diff_hunk_lines=diff_hunk_lines,
         )
 
-    def _fetch_filtered_page(
-        self,
-        meta: PullRequestMeta,
-        context: TimelineContext,
-        page: int,
-        *,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
-    ) -> TimelinePage:
-        timeline_window = parse_timeline_window(after=context.timeline_after, before=context.timeline_before)
-        if not timeline_window.active:
-            result = context.filtered_pages.get(page)
-            if result is None:
-                raise RuntimeError(f"filtered timeline page {page} is unavailable")
-            return result
-
-        if timeline_window.after is not None:
-            collected, _ = self._collect_filtered_from_end(
-                meta,
-                page_size=context.page_size,
-                timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
-            )
-        else:
-            collected, _ = self._collect_filtered_from_start(
-                meta,
-                page_size=context.page_size,
-                timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
-            )
-
-        filtered_pages = _build_local_filtered_pages(collected=collected, page_size=context.page_size)
-        result = filtered_pages.get(page)
-        if result is None:
-            raise RuntimeError(f"filtered timeline page {page} is unavailable")
-        return result
-
     def _build_filtered_initial(
         self,
         meta: PullRequestMeta,
@@ -354,7 +296,6 @@ class TimelinePager:
         if timeline_window.after is not None:
             collected, total_count = self._collect_filtered_from_end(
                 meta,
-                page_size=page_size,
                 timeline_window=timeline_window,
                 show_resolved_details=show_resolved_details,
                 show_outdated_details=show_outdated_details,
@@ -400,7 +341,6 @@ class TimelinePager:
         self,
         meta: PullRequestMeta,
         *,
-        page_size: int,
         timeline_window: TimelineWindow,
         show_resolved_details: bool,
         show_outdated_details: bool,
@@ -409,73 +349,18 @@ class TimelinePager:
         review_threads_window: int | None,
         diff_hunk_lines: int | None,
     ) -> tuple[list[tuple[int, TimelineEvent]], int]:
-        seed_page = self._client.fetch_timeline_backward(
-            meta.ref,
-            page_size=1,
-            before=None,
-            timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
-            kind=meta.kind,
-        )
-        total_count = seed_page.total_count
-        total_pages = _page_count(total_count, page_size)
-        last_page_size = _page_size_for_page(
-            page=total_pages,
-            total_count=total_count,
-            total_pages=total_pages,
-            default_size=page_size,
-        )
-
-        page_number = total_pages
-        current_page = seed_page
-        if last_page_size != 1:
-            current_page = self._client.fetch_timeline_backward(
-                meta.ref,
-                page_size=last_page_size,
-                before=None,
-                timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
-                kind=meta.kind,
-            )
-        current_page = _with_absolute_indexes(
-            current_page,
-            page=page_number,
-            total_count=total_count,
-            total_pages=total_pages,
-            default_page_size=page_size,
-        )
-
+        # Old bodies may have been edited in the window. Traverse all cursors,
+        # independently of the visible page size, without a redundant seed read.
+        before: str | None = None
+        seen: set[str] = set()
         collected: list[tuple[int, TimelineEvent]] = []
+        total_count = None
+        remaining = 0
         while True:
-            collected.extend(_matching_items(current_page, timeline_window))
-            if not current_page.page_info.has_previous_page:
-                break
-            # An older comment may have been edited inside the selected window.
-            # Creation-time ordering cannot bound an incremental edit scan.
-
-            before_cursor = current_page.page_info.start_cursor
-            if before_cursor is None:
-                raise RuntimeError("timeline backward cursor unexpectedly missing")
-            page_number -= 1
-            current_page = self._client.fetch_timeline_backward(
+            batch = self._client.fetch_timeline_backward(
                 meta.ref,
-                page_size=_page_size_for_page(
-                    page=page_number,
-                    total_count=total_count,
-                    total_pages=total_pages,
-                    default_size=page_size,
-                ),
-                before=before_cursor,
+                page_size=100,
+                before=before,
                 timeline_window=timeline_window,
                 show_resolved_details=show_resolved_details,
                 show_outdated_details=show_outdated_details,
@@ -485,14 +370,23 @@ class TimelinePager:
                 diff_hunk_lines=diff_hunk_lines,
                 kind=meta.kind,
             )
-            current_page = _with_absolute_indexes(
-                current_page,
-                page=page_number,
-                total_count=total_count,
-                total_pages=total_pages,
-                default_page_size=page_size,
+            if total_count is None:
+                total_count = batch.total_count if batch.page_info.has_previous_page else len(batch.items)
+                remaining = total_count
+            remaining -= len(batch.items)
+            collected.extend(
+                (index, event)
+                for index, event in enumerate(batch.items, start=remaining + 1)
+                if _event_matches_window(event, timeline_window)
             )
-
+            if not batch.page_info.has_previous_page:
+                break
+            before = batch.page_info.start_cursor
+            if not before or before in seen:
+                raise RuntimeError("timeline backward pagination did not advance")
+            seen.add(before)
+        if remaining:
+            raise RuntimeError("timeline changed while loading updates; refresh the view")
         collected.sort(key=lambda item: item[0])
         return collected, total_count
 
@@ -511,6 +405,7 @@ class TimelinePager:
     ) -> tuple[list[tuple[int, TimelineEvent]], int]:
         page_number = 1
         after_cursor: str | None = None
+        seen: set[str] = set()
         total_count: int | None = None
         total_pages: int | None = None
         collected: list[tuple[int, TimelineEvent]] = []
@@ -555,8 +450,9 @@ class TimelinePager:
                 break
 
             after_cursor = current_page.page_info.end_cursor
-            if after_cursor is None:
-                raise RuntimeError("timeline forward cursor unexpectedly missing")
+            if not after_cursor or after_cursor in seen:
+                raise RuntimeError("timeline forward pagination did not advance")
+            seen.add(after_cursor)
             page_number += 1
 
         assert total_count is not None
@@ -786,7 +682,7 @@ def _with_absolute_indexes(
     )
     return TimelinePage(
         items=page_result.items,
-        total_count=page_result.total_count,
+        total_count=total_count,
         page_info=page_result.page_info,
         absolute_indexes=tuple(range(start_index, start_index + len(page_result.items))),
     )

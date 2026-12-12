@@ -65,7 +65,7 @@ query($owner:String!,$name:String!,$number:Int!,$pageSize:Int!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       timelineItems(first:$pageSize,after:$after,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,REVIEW_DISMISSED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVENT,BASE_REF_CHANGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT]){
-        totalCount
+        totalCount filteredCount
         pageInfo{hasNextPage hasPreviousPage startCursor endCursor}
         nodes{
           __typename
@@ -170,7 +170,7 @@ query($owner:String!,$name:String!,$number:Int!,$pageSize:Int!,$after:String){
   repository(owner:$owner,name:$name){
     issue(number:$number){
       timelineItems(first:$pageSize,after:$after,itemTypes:[ISSUE_COMMENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVENT,MARKED_AS_DUPLICATE_EVENT,CLOSED_EVENT,REOPENED_EVENT]){
-        totalCount
+        totalCount filteredCount
         pageInfo{hasNextPage hasPreviousPage startCursor endCursor}
         nodes{
           __typename
@@ -280,7 +280,7 @@ query($owner:String!,$name:String!,$number:Int!,$pageSize:Int!,$before:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       timelineItems(last:$pageSize,before:$before,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,REVIEW_DISMISSED_EVENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVENT,BASE_REF_CHANGED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT]){
-        totalCount
+        totalCount filteredCount
         pageInfo{hasNextPage hasPreviousPage startCursor endCursor}
         nodes{
           __typename
@@ -385,7 +385,7 @@ query($owner:String!,$name:String!,$number:Int!,$pageSize:Int!,$before:String){
   repository(owner:$owner,name:$name){
     issue(number:$number){
       timelineItems(last:$pageSize,before:$before,itemTypes:[ISSUE_COMMENT,CROSS_REFERENCED_EVENT,REFERENCED_EVENT,LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVENT,MARKED_AS_DUPLICATE_EVENT,CLOSED_EVENT,REOPENED_EVENT]){
-        totalCount
+        totalCount filteredCount
         pageInfo{hasNextPage hasPreviousPage startCursor endCursor}
         nodes{
           __typename
@@ -1327,7 +1327,7 @@ query($owner:String!,$name:String!,$after:String){
             threads_by_review: dict[str, list[dict[str, object]]] = {}
         else:
             connection = _run_graphql_connection(FORWARD_TIMELINE_QUERY, variables, subject_key="pullRequest")
-            threads_by_review = self._get_review_threads_by_review(ref)
+            threads_by_review = self._get_review_threads_by_review(ref) if _has_review(connection) else {}
         return _parse_timeline_page(
             connection,
             ref=ref,
@@ -1372,7 +1372,7 @@ query($owner:String!,$name:String!,$after:String){
             threads_by_review: dict[str, list[dict[str, object]]] = {}
         else:
             connection = _run_graphql_connection(BACKWARD_TIMELINE_QUERY, variables, subject_key="pullRequest")
-            threads_by_review = self._get_review_threads_by_review(ref)
+            threads_by_review = self._get_review_threads_by_review(ref) if _has_review(connection) else {}
         return _parse_timeline_page(
             connection,
             ref=ref,
@@ -2632,6 +2632,13 @@ def _run_command_text(
     raise GhCommandError(cmd=cmd, stderr="", attempts=attempts, max_attempts=attempts)
 
 
+def _has_review(connection: dict[str, object]) -> bool:
+    return any(
+        isinstance(node, dict) and node.get("__typename") == "PullRequestReview"
+        for node in _as_list(connection.get("nodes"))
+    )
+
+
 def _parse_timeline_page(
     connection: dict[str, object],
     *,
@@ -2647,7 +2654,11 @@ def _parse_timeline_page(
     viewer_login: str,
     subject_kind: str = "pr",
 ) -> TimelinePage:
-    total_count = _as_int_default(connection.get("totalCount"), default=0)
+    # Only the unbounded first/last query supplies the size of the whole selected
+    # timeline. totalCount can include events outside the returned item types.
+    total_count = _as_int_default(
+        connection.get("filteredCount"), default=_as_int_default(connection.get("totalCount"), default=0)
+    )
     page_info_obj = _as_dict(connection.get("pageInfo"), context="pageInfo")
     page_info = PageInfo(
         has_next_page=bool(page_info_obj.get("hasNextPage")),
@@ -2675,7 +2686,8 @@ def _parse_timeline_page(
         if parsed is not None:
             items.append(parsed)
 
-    items.sort(key=lambda value: value.timestamp)
+    # A commit's timestamp can precede earlier timeline events. Sorting within
+    # a batch would make absolute indexes depend on the requested page size.
     return TimelinePage(items=items, total_count=total_count, page_info=page_info)
 
 
