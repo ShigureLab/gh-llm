@@ -8,8 +8,9 @@ import sys
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
+from statistics import median
 
-from .runner import Result, compare, measure
+from .runner import METRICS, Result, compare, measure
 from .tasks import TASKS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,28 @@ def reference_results(args: argparse.Namespace) -> dict[str, Result]:
         command.append("--legacy")
     payload = subprocess.check_output(command, cwd=ROOT)
     return {name: Result(**row) for name, row in json.loads(payload)["results"].items()}
+
+
+def comparison_summary(results: dict[str, Result], baseline: dict[str, Result]) -> list[str]:
+    complete = [name for name, value in results.items() if not value.errors]
+    comparable = [name for name in complete if not baseline[name].errors]
+    lines = [f"Comparable tasks: {len(comparable)}. Newly complete: {len(complete) - len(comparable)}."]
+    if not comparable:
+        return lines
+    for metric in METRICS:
+        costs = [(getattr(baseline[name], metric), getattr(results[name], metric)) for name in comparable]
+        if any(old is None or new is None for old, new in costs):
+            continue
+        old_total = sum(old for old, _ in costs)
+        new_total = sum(new for _, new in costs)
+        lower = sum(new < old for old, new in costs)
+        total_change = f"{new_total / old_total - 1:+6.1%}" if old_total else "   n/a"
+        ratios = [new / old - 1 for old, new in costs if old]
+        middle = f"{median(ratios):+6.1%}" if ratios else "   n/a"
+        lines.append(
+            f"{metric:10} {old_total:>6} → {new_total:>6}  {total_change}  median {middle}  lower on {lower}/{len(costs)}"
+        )
+    return lines
 
 
 def main() -> int:
@@ -113,6 +136,8 @@ def main() -> int:
         print(json.dumps({"version": __version__, "results": {k: asdict(v) for k, v in results.items()}}, indent=2))
     else:
         print(f"Evidence complete on {sum(not r.errors for r in results.values())}/{len(results)} tasks.")
+        if baseline and not args.case:
+            print("\n".join(comparison_summary(results, baseline)))
     return int(failed)
 
 

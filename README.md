@@ -1,6 +1,6 @@
 # gh-llm
 
-Structured GitHub context for LLMs — read PRs, issues, and repos the way GitHub Web shows them, as LLM-friendly text with actionable commands.
+Read GitHub PRs, issues and review conversations from a terminal or coding agent. Start with a short overview, then follow an ID or permalink to the original evidence.
 
 <p align="center">
   <a href="https://python.org/" target="_blank"><img alt="PyPI - Python Version" src="https://img.shields.io/pypi/pyversions/gh-llm?logo=python&style=flat-square"></a>
@@ -13,17 +13,19 @@ Structured GitHub context for LLMs — read PRs, issues, and repos the way GitHu
   <a href="https://gitmoji.dev"><img alt="Gitmoji" src="https://img.shields.io/badge/gitmoji-%20😜%20😍-FFDD67?style=flat-square"></a>
 </p>
 
-## Core Goal
+## Try v0.2
 
-`gh-llm` gives you (or your AI agent) the same context a human reviewer gets on GitHub Web — rendered as structured text with ready-to-run follow-up commands at every decision point.
+This development branch changes the default reading view. Run it from this checkout while installed packages and extensions may still be on v0.1.
 
-## Key Ideas
+```bash
+uv run --locked gh-llm pr view 77938 --repo PaddlePaddle/Paddle
+uv run --locked gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show threads --json
+uv run --locked gh-llm read 'https://github.com/PaddlePaddle/Paddle/pull/80088#discussion_r4897518788'
+```
 
-- **Timeline-first rendering** — Comments, reviews, commits, labels, references, force-pushes, and state changes merge into one ordered stream that mirrors the GitHub Web experience.
-- **Real cursor pagination** — Uses GitHub GraphQL `first/after` and `last/before` cursors, so page expansion always fetches real server-side data instead of slicing locally.
-- **Progressive context loading** — Shows the first + last page first (high-signal summary), then expands hidden pages or events only on request.
-- **Action-oriented output** — Places ready-to-run `gh` / `gh-llm` commands at decision points: expand, view detail, reply, resolve, review.
-- **Stateless interaction model** — No fragile local session state between commands.
+The CLI keeps no session state. Each overview identifies its subject, fetch time, recent activity and available context. PRs include the head SHA and all unresolved review thread IDs, including outdated locations. Open PRs also show checks and merge readiness. Use `--show timeline` for paged history, `--show summary` for metadata and the full description, or `--show all` for every section including action templates.
+
+See the [reading evaluation](evals/README.md) to compare two revisions on the same questions.
 
 ## Requirements
 
@@ -51,7 +53,7 @@ The extension entrypoint forwards to local repository path via `uv run --project
 
 ## Install Skill
 
-If you want the reusable GitHub conversation skill, install it directly from this repo:
+The [conversation skill](skills/github-conversation/SKILL.md) includes references for reviews, publishing and merging. Use the entire skill directory with the matching CLI version. For the default branch, install it with the skills CLI.
 
 ```bash
 npx skills add https://github.com/ShigureLab/gh-llm --skill github-conversation
@@ -59,24 +61,40 @@ npx skills add https://github.com/ShigureLab/gh-llm --skill github-conversation
 
 ## Quick Start
 
-### PR Reading
+### Read one object
 
-Read a PR's full timeline — metadata, comments, reviews, checks — with progressive expansion:
+For a known object, use its GitHub node ID or permalink directly. No repository checkout is needed.
 
 ```bash
-# Initial read: show first + last timeline pages with actionable hints
-gh-llm pr view 77900 --repo PaddlePaddle/Paddle
-gh llm pr view 77900 --repo PaddlePaddle/Paddle
+gh-llm read PRRT_kwDOA-qtos7DOGdl
+gh-llm read 'https://github.com/PaddlePaddle/Paddle/pull/80088#discussion_r4897518788'
+gh-llm read 'https://github.com/ShigureLab/gh-llm/issues/44#issuecomment-4233372686'
+```
 
-# Later incremental read: reuse the previous frontmatter `fetched_at`
-gh-llm pr view 77900 --repo PaddlePaddle/Paddle --after 2026-04-08T02:41:17Z
+| Input                                                            | Result                                                               |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `PRRT_` thread or `PRRC_` comment, `#discussion_r…`, `/files#r…` | Complete conversation in order, original diff and current resolution |
+| `PRR_` or `#pullrequestreview-…`                                 | Review body and its conversations, including threads it replied to   |
+| `IC_` or `#issuecomment-…`                                       | One issue or PR comment with attribution and edit time               |
+| Bare github.com issue or PR URL                                  | Same overview as `view`                                              |
 
-# Show selected regions only
-gh-llm pr view 77900 --repo PaddlePaddle/Paddle --show timeline,checks
+Full reads show source Markdown, including minimized content with a label. The first and last excerpts in a thread index can omit important context. Follow the ID before quoting a suggestion or deciding whether a finding was addressed.
 
-# Expand one hidden timeline page
-gh-llm pr timeline-expand 2 --pr 77900 --repo PaddlePaddle/Paddle
-gh-llm pr timeline-expand 2 --pr 77900 --repo PaddlePaddle/Paddle --after 2026-04-08T02:41:17Z
+### PR Reading
+
+```bash
+# Inspect a PR and its most recent eight selected events
+gh-llm pr view 77938 --repo PaddlePaddle/Paddle
+gh llm pr view 77938 --repo PaddlePaddle/Paddle
+
+# Locate unresolved discussions across the whole PR
+gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show threads
+gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show threads --json --expand resolved
+
+# Read full history in pages or refresh since a previous fetched_at
+gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show timeline,checks
+gh-llm pr timeline-expand 2 --pr 77938 --repo PaddlePaddle/Paddle
+gh-llm pr view 77938 --repo PaddlePaddle/Paddle --show meta,timeline --after 2026-04-08T02:41:17Z
 
 # Auto-expand folded content in default/timeline view
 gh-llm pr view 77900 --repo PaddlePaddle/Paddle --expand resolved,minimized
@@ -110,7 +128,7 @@ Native stacks appear in the default PR overview with bottom-to-top ordering, the
 
 Checks are paginated and tied to the PR head. Workflow names and run links distinguish same-named jobs; the display keeps the latest reported run per workflow and event. For stacks, required checks come from the stack target's classic branch protection and rulesets, with missing contexts shown as `EXPECTED`. Required checks pinned to an app must match that app; optional failures alone do not block a stack merge. If branch rules are inaccessible, the output reports that required-check coverage is incomplete. `pr checks --all` also shows historical head checks for closed and merged PRs.
 
-Stack mergeability describes the unmerged layers from the bottom through the selected PR and their blockers, then offers `gh-llm pr merge` commands pinned to the inspected head. GitHub makes the final readiness decision. Diff and `review-start` remain scoped to the selected PR and its direct base; cumulative stack diffs are not included. Base branch changes appear in the timeline. Historical stack join/leave events are not reconstructed: the API does not reliably expose their historical stack IDs.
+Stack mergeability describes unmerged layers from the bottom through the selected PR and their blockers. Request `--show mergeability,actions` for head-pinned merge templates when no blockers are reported. GitHub makes the final readiness decision. Diff and `review-start` remain scoped to the selected PR and its direct base; cumulative stack diffs are not included. Base branch changes appear in the timeline. Historical stack join/leave events are not reconstructed: the API does not reliably expose their historical stack IDs.
 
 ### Merging PRs and Native Stacks
 
@@ -152,11 +170,11 @@ gh-llm pr body-template \
 ```
 
 If the repo has no PR template, `gh-llm` falls back to a simple editable scaffold.
-The bundled `skills/github-conversation/SKILL.md` also documents this workflow for skill users.
+The [publishing reference](skills/github-conversation/references/publishing.md) covers this workflow.
 
 ### Issue Reading
 
-Issue reading works the same way as PR reading — timeline view with progressive expansion:
+Issue overviews include the report and recent activity. Use the timeline for earlier events.
 
 ```bash
 gh-llm issue view 77924 --repo PaddlePaddle/Paddle
@@ -169,28 +187,15 @@ gh-llm issue view 77924 --repo PaddlePaddle/Paddle --expand minimized,details
 gh-llm issue view 77924 --repo PaddlePaddle/Paddle --show meta,description
 ```
 
-For incremental follow-ups, copy the previous output's `fetched_at` value into `--after <fetched_at>`. This includes older comments and reviews whose latest body edit falls in the selected window. Edited items show their current body and last edit time; affected review threads retain their conversation context. Original event timestamps and ordering stay unchanged.
+### Choose the scope
 
-Use `--before` with `--after` to bound that window. On its own, `--before` selects older timeline events by their original timestamps. These views show current content, not historical versions of edited text.
+Both `pr view` and `issue view` accept repeated or comma-separated `--show` values. Use `meta`, `description`, `summary` (both), `timeline`, `actions` or `all`. A PR also supports `threads`, `checks`, `mergeability` and `stack`. Explicit section reads skip the timeline unless selected. The versioned `--json` response requires `--show threads` alone. It covers the entire PR.
 
-When `--show` does not include `timeline` (for example `--show meta`, `--show summary`, or `--show actions`), both `pr view` and `issue view` stay on the lightweight metadata path and skip timeline bootstrap.
+A page size, time window, diff hunk limit or explicit expansion without `--show` opens paged history. It shows the first and last pages and includes the preceding page for a short tail. Follow the printed command to continue. Pass `--actions` on `timeline-expand` for inline edit and reply templates. On `view`, add `actions` to the chosen sections.
 
-Use `--show` to choose which output sections to render. Use `--expand` to automatically open folded content within those sections.
+For refreshes, use the previous `fetched_at` with `--after`. Older posts reappear when their last edit or a reply falls inside the window. `--before` alone uses original timestamps. Both bounds are exclusive. The CLI returns current content and preserves the selected timeline's event numbering. When a discussion appears in several reviews, later references in the same output point to its first visible appearance.
 
-Use `--auto-collapse-author <login>` on `pr view`, `pr timeline-expand`, `issue view`, or `issue timeline-expand` to replace selected authors' timeline comments/reviews with a compact placeholder that includes author, node/review id, and body size. Values are case-insensitive, may start with `@`, and support comma-separated or repeated flags. Without this option, output is unchanged. To view full content, run the emitted `comment-expand` / `review-expand` command, or rerun without `--auto-collapse-author`.
-
-`--expand` values:
-
-- PR: `resolved`, `minimized`, `details`, `all`
-- Issue: `minimized`, `details`, `all`
-- Supports comma-separated values and repeated flags.
-
-`--show` values:
-
-- PR: `meta`, `description`, `timeline`, `checks`, `actions`, `mergeability`, `stack`, `all`
-- Issue: `meta`, `description`, `timeline`, `actions`, `all`
-- Supports comma-separated values and repeated flags.
-- `summary` is supported as an alias for `meta,description`.
+Use `--expand minimized,details` to open folded content. PRs also support `resolved`. Use `all` to expand all supported categories. `--auto-collapse-author LOGIN` folds selected authors' contributions in overviews, indexes and timelines. Logins are case-insensitive, may start with `@` and support repeated flags and comma-separated lists.
 
 ### Comment / Thread Actions
 
@@ -257,7 +262,7 @@ gh-llm pr review-start --pr 78255 --repo PaddlePaddle/Paddle --path 'TensorBody.
 gh-llm pr review-start --pr 78255 --repo PaddlePaddle/Paddle --page 2 --page-size 5 --head <head_sha>
 ```
 
-It prints changed-file page summary, existing review-thread summaries with lightweight comment previews inline on matching diff lines when possible, per-hunk commentable LEFT/RIGHT line ranges, numbered diff lines, and ready-to-run review-comment commands.
+The diff includes numbered lines, commentable LEFT/RIGHT ranges, and nearby review conversations. Add `--actions` to `review-start` for pinned review-comment templates.
 Generated follow-up commands reuse `--head <head_sha>` automatically so pagination and inline review commands stay on the same PR snapshot; stale snapshots are rejected with a refresh hint.
 Use `--context-lines <n>` when the GitHub patch hunk is too tight and you need a small amount of extra unchanged code around it.
 
@@ -359,24 +364,24 @@ Submit behavior:
 
 This supports the normal flow where one review contains multiple inline comments.
 
-## Render Conventions
+## Render conventions
 
-All output follows consistent formatting rules so both humans and LLMs can parse it reliably:
-
-- **Metadata** is rendered as YAML-style frontmatter at the top of PR/issue views.
-- Frontmatter includes `fetched_at`, so the next incremental read can use `--after <fetched_at>`.
-- When timeline filtering is active, frontmatter also includes `timeline_after` / `timeline_before` and filtered vs unfiltered event counts.
-- **Description** is wrapped in `<description>...</description>` tags.
-- **Comment bodies** use `<comment>...</comment>` tags to avoid markdown fence ambiguity with code blocks inside comments.
-- **Hidden timeline sections** are separated by `---` dividers and include ready-to-run expand commands to load the omitted content.
+- The default overview bounds the description and recent excerpts. Use `--show description` to read the full Markdown or `--show meta` to get metadata as YAML-style frontmatter.
+- An explicit `--show meta,timeline` includes the checkpoint, page size, event count and any time bounds. Filtered reads add the unfiltered selected count.
+- In thread inventories, `L` and `R` identify diff sides. `[original]` marks an old line and `[outdated]` marks an outdated location. Resolution is independent of those flags.
+- Use stable GitHub IDs for a subsequent read. Event indices and page positions can change as a timeline evolves.
 
 ## Development
 
 ```bash
 uv run ruff check
-uv run ty check --error-on-warning src/gh_llm tests
+uv run ty check --error-on-warning src/gh_llm tests evals
 uv run pytest -q
+uv run python -m evals --strict
+just eval --baseline main --legacy
 ```
+
+The last command compares costs with the original commands on `main`, including `o200k_base` tokens. See the [evaluation guide](evals/README.md) for transcripts and comparisons with other refs.
 
 ## License
 

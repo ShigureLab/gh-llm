@@ -277,6 +277,10 @@ class Replay:
             return {"data": {"repository": {"ref": None}}}
         pr = self.pr.copy()
         issue = self.issue.copy()
+        if "labels(" in query:
+            pr["labels"] = requested_page(query, params, "labels", pr["labels"])
+        if "headRef{" in query:
+            pr["headRef"] = None if pr["merged"] else {"name": pr["headRefName"]}
         if "timelineItems(" in query:
             target = issue if "issue(number:" in query else pr
             total = {"overlap": 12, "history": 94}.get(self.scene, len(self.events))

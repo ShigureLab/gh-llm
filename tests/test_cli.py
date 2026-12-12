@@ -22,6 +22,51 @@ class FakeCompletedProcess:
         self.stderr = stderr
 
 
+def _pr_view_payload(pr_number: int) -> dict[str, Any]:
+    state = "OPEN"
+    changed_files = 1
+    if pr_number == 77827:
+        state = "CLOSED"
+    elif pr_number == 77960:
+        state = "MERGED"
+    elif pr_number == 78255:
+        changed_files = 3
+    merge_state_status = "CLEAN"
+    mergeable = "MERGEABLE"
+    if pr_number == 77971:
+        merge_state_status = "DIRTY"
+        mergeable = "CONFLICTING"
+    commits_payload: dict[str, Any] = {"nodes": []}
+    if pr_number == 77972:
+        commits_payload = {
+            "nodes": [
+                {
+                    "messageHeadline": "Feature change",
+                    "messageBody": "Improvements\n\nCo-authored-by: Alice Example <alice@example.com>",
+                },
+                {
+                    "messageHeadline": "Follow-up",
+                    "messageBody": "Co-authored-by: Bob Example <bob@example.com>",
+                },
+            ]
+        }
+    return {
+        "number": pr_number,
+        "title": "Timeline test",
+        "url": f"https://github.com/PaddlePaddle/Paddle/pull/{pr_number}",
+        "author": {"login": "ShigureNyako"},
+        "state": state,
+        "isDraft": False,
+        "body": "This is PR description",
+        "updatedAt": "2026-02-16T09:00:00Z",
+        "changedFiles": changed_files,
+        "mergeStateStatus": merge_state_status,
+        "mergeable": mergeable,
+        "commits": commits_payload,
+        "reactionGroups": [{"content": "ROCKET", "users": {"totalCount": 1}}],
+    }
+
+
 class GhResponder:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
@@ -33,52 +78,7 @@ class GhResponder:
 
         if cmd[:3] == ["gh", "pr", "view"]:
             pr_number = self._extract_pr_number(cmd)
-            state = "OPEN"
-            changed_files = 1
-            if pr_number == 77827:
-                state = "CLOSED"
-            elif pr_number == 77960:
-                state = "MERGED"
-            elif pr_number == 78255:
-                changed_files = 3
-            merge_state_status = "CLEAN"
-            mergeable = "MERGEABLE"
-            if pr_number == 77971:
-                merge_state_status = "DIRTY"
-                mergeable = "CONFLICTING"
-            commits_payload: dict[str, Any] = {"nodes": []}
-            if pr_number == 77972:
-                commits_payload = {
-                    "nodes": [
-                        {
-                            "messageHeadline": "Feature change",
-                            "messageBody": "Improvements\n\nCo-authored-by: Alice Example <alice@example.com>",
-                        },
-                        {
-                            "messageHeadline": "Follow-up",
-                            "messageBody": "Co-authored-by: Bob Example <bob@example.com>",
-                        },
-                    ]
-                }
-            return FakeCompletedProcess(
-                json.dumps(
-                    {
-                        "number": pr_number,
-                        "title": "Timeline test",
-                        "url": f"https://github.com/PaddlePaddle/Paddle/pull/{pr_number}",
-                        "author": {"login": "ShigureNyako"},
-                        "state": state,
-                        "isDraft": False,
-                        "body": "This is PR description",
-                        "updatedAt": "2026-02-16T09:00:00Z",
-                        "changedFiles": changed_files,
-                        "mergeStateStatus": merge_state_status,
-                        "mergeable": mergeable,
-                        "commits": commits_payload,
-                        "reactionGroups": [{"content": "ROCKET", "users": {"totalCount": 1}}],
-                    }
-                )
-            )
+            return FakeCompletedProcess(json.dumps(_pr_view_payload(pr_number)))
 
         if cmd[:3] == ["gh", "pr", "diff"]:
             return FakeCompletedProcess(
@@ -239,6 +239,7 @@ class GhResponder:
         if "pullRequest(number:$number){" in query and "id" in query and "timelineItems" not in query:
             if "headRefName" in query and "headRepository" in query:
                 pr_number = _extract_field_int(cmd, "number")
+                summary = _pr_view_payload(pr_number) if "labels(first:100)" in query else {}
                 repo_payload: dict[str, Any] = {
                     "mergeCommitAllowed": True,
                     "squashMergeAllowed": True,
@@ -252,6 +253,7 @@ class GhResponder:
                                     "repository": {
                                         **repo_payload,
                                         "pullRequest": {
+                                            **summary,
                                             "id": "PR_kwDOA-qtos5closed",
                                             "merged": False,
                                             "headRefName": "feature/keep-branch",
@@ -271,6 +273,7 @@ class GhResponder:
                                     "repository": {
                                         **repo_payload,
                                         "pullRequest": {
+                                            **summary,
                                             "id": "PR_kwDOA-qtos5merged",
                                             "merged": True,
                                             "headRefName": "feature/deleted-branch",
@@ -291,6 +294,7 @@ class GhResponder:
                                 "repository": {
                                     **repo_payload,
                                     "pullRequest": {
+                                        **summary,
                                         "id": "PR_kwDOA-qtos5xxxx",
                                         "merged": False,
                                         "headRefName": "feature/open-branch",
@@ -575,7 +579,19 @@ def test_view_and_expand_use_real_cursor_pagination(
     responder = GhResponder()
     monkeypatch.setattr(github_api.subprocess, "run", responder.run)
 
-    code = cli.run(["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"])
+    code = cli.run(
+        [
+            "pr",
+            "view",
+            "77928",
+            "--repo",
+            "PaddlePaddle/Paddle",
+            "--page-size",
+            "2",
+            "--show",
+            "summary,timeline,checks,actions",
+        ]
+    )
     assert code == 0
 
     out = capsys.readouterr().out
@@ -1027,7 +1043,17 @@ def test_pr_view_after_edited_thread_keeps_context_and_counts_comments_once(
     monkeypatch.setattr(sys.modules[__name__], "_review_threads_payload", lambda after: thread_payload)
     monkeypatch.setattr(github_api.subprocess, "run", GhResponder().run)
 
-    args = ["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"]
+    args = [
+        "pr",
+        "view",
+        "77928",
+        "--repo",
+        "PaddlePaddle/Paddle",
+        "--page-size",
+        "2",
+        "--show",
+        "meta,timeline,actions",
+    ]
     args.extend(["--after", "2026-02-14T15:00:00Z", "--before", "2026-02-14T15:10:00Z"])
     if folding == "author":
         args.extend(["--auto-collapse-author", "reviewer"])
@@ -1567,6 +1593,7 @@ def test_pr_timeline_expand_with_after_uses_filtered_page_numbers(
             "2",
             "--after",
             "2026-02-14T14:44:36Z",
+            "--actions",
         ]
     )
     assert code == 0
@@ -1839,7 +1866,7 @@ def test_issue_view_and_expand_use_real_cursor_pagination(
     responder = GhResponder()
     monkeypatch.setattr(github_api.subprocess, "run", responder.run)
 
-    code = cli.run(["issue", "view", "77924", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"])
+    code = cli.run(["issue", "view", "77924", "--repo", "PaddlePaddle/Paddle", "--page-size", "2", "--show", "all"])
     assert code == 0
     out = capsys.readouterr().out
     assert "issue: 77924" in out
@@ -2067,7 +2094,7 @@ def test_pr_review_actions_for_llm_flow(
     responder = GhResponder()
     monkeypatch.setattr(github_api.subprocess, "run", responder.run)
 
-    code = cli.run(["pr", "review-start", "--pr", "77928", "--repo", "PaddlePaddle/Paddle"])
+    code = cli.run(["pr", "review-start", "--pr", "77928", "--repo", "PaddlePaddle/Paddle", "--actions"])
     assert code == 0
     out = capsys.readouterr().out
     assert "## Review Start" in out
@@ -2084,7 +2111,7 @@ def test_pr_review_actions_for_llm_flow(
         "gh-llm pr review-comment --path '<path>' --start-line <start_line> --line <line> --side RIGHT --body-file '<review_comment.md>' --head 3333333333333333333333333333333333333333 --pr 77928 --repo PaddlePaddle/Paddle"
         in out
     )
-    assert "gh-llm pr thread-expand <thread_id> --pr 77928 --repo PaddlePaddle/Paddle" in out
+    assert "gh-llm read <PRRT_id>" in out
     assert "### File 1/1: python/test_file.py" in out
     assert "Status: modified (+1 -1, 2 changes)" in out
     assert "Existing review threads in this file: 2 (1 active, 1 resolved)" in out
@@ -2949,7 +2976,9 @@ def test_rest_viewer_login_eof_retries_with_backoff(
     monkeypatch.setattr(github_api.subprocess, "run", flaky_run)
     monkeypatch.setattr(github_api.time, "sleep", no_sleep)
 
-    code = cli.run(["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"])
+    code = cli.run(
+        ["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2", "--show", "timeline,actions"]
+    )
     assert code == 0
     out = capsys.readouterr().out
     assert "### Page 1/4" in out
@@ -3063,7 +3092,7 @@ def test_pr_view_graphql_transport_error_uses_layered_diagnostics(
     monkeypatch.setattr(github_api.time, "sleep", no_sleep)
     monkeypatch.setenv("GH_LLM_DISPLAY_CMD", "gh llm")
 
-    code = cli.run(["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"])
+    code = cli.run(["pr", "view", "feature/branch", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"])
     assert code == 1
     assert state["attempts"] == 6
     err = capsys.readouterr().err
@@ -4873,11 +4902,11 @@ def test_pr_mergeability_show_merge_actions_with_repo_method_filter(
 ) -> None:
     monkeypatch.setattr(github_api.subprocess, "run", GhResponder().run)
 
-    code = cli.run(["pr", "view", "77972", "--repo", "PaddlePaddle/Paddle", "--show", "mergeability"])
+    code = cli.run(["pr", "view", "77972", "--repo", "PaddlePaddle/Paddle", "--show", "mergeability,actions"])
     assert code == 0
     out = capsys.readouterr().out
     assert "## Mergeability" in out
-    assert "Status: Merging is allowed" in out
+    assert "Status: No blockers reported" in out
     assert "⌨ merge_subject: 'Timeline test (#77972)'" in out
     assert "⌨ merge_body (default):" in out
     assert "   <optional_merge_body>" in out
@@ -4900,7 +4929,7 @@ def test_pr_mergeability_rebase_action_has_no_subject_or_body(
 ) -> None:
     monkeypatch.setattr(github_api.subprocess, "run", GhResponder().run)
 
-    code = cli.run(["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--show", "mergeability"])
+    code = cli.run(["pr", "view", "77928", "--repo", "PaddlePaddle/Paddle", "--show", "mergeability,actions"])
     assert code == 0
     out = capsys.readouterr().out
     rebase_action = next(line for line in out.splitlines() if "⏎ rebase:" in line)

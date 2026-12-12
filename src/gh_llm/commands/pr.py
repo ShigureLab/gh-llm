@@ -3,7 +3,7 @@ import os
 import re
 import shlex
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,12 +11,14 @@ from gh_llm.commands.options import (
     add_auto_collapse_author_argument,
     add_body_input_arguments,
     add_timeline_window_arguments,
+    explicit_ref,
     maybe_resolve_subject,
     parse_auto_collapse_authors,
     parse_timeline_window,
     raise_unknown_option_value,
     resolve_file_or_inline_text,
     resolve_subject,
+    use_overview,
 )
 from gh_llm.commands.pr_merge import register_merge_parsers
 from gh_llm.github_api import GitHubClient
@@ -30,16 +32,17 @@ from gh_llm.render import (
     render_description,
     render_event_detail,
     render_event_detail_blocks,
-    render_expand_hints,
     render_frontmatter,
     render_header,
-    render_hidden_gap,
+    render_history,
     render_mergeability_section,
+    render_overview_header,
     render_page,
     render_pr_actions,
+    render_recent,
 )
 from gh_llm.stack_render import render_stack_section
-from gh_llm.threads import explicit_ref, fetch_thread_index
+from gh_llm.threads import fetch_thread_index
 
 if TYPE_CHECKING:
     from gh_llm.models import (
@@ -68,7 +71,7 @@ class _ShowOptions:
     description: bool = True
     timeline: bool = True
     checks: bool = True
-    actions: bool = True
+    actions: bool = False
     mergeability: bool = True
     stack: bool = True
     threads: bool = False
@@ -87,11 +90,11 @@ def register_pr_parser(subparsers: Any) -> None:
 
     view_parser = pr_subparsers.add_parser(
         "view",
-        help="show PR overview with timeline, checks, and actions",
+        help="inspect head, recent activity, unresolved threads and checks",
     )
     view_parser.add_argument("pr", nargs="?", help="PR number/url/branch")
     view_parser.add_argument("--repo", help="repository in OWNER/REPO format")
-    view_parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE, help="timeline entries per page")
+    view_parser.add_argument("--page-size", type=int, help="open paged history with this many events per page")
     view_parser.add_argument(
         "--show",
         action="append",
@@ -107,7 +110,6 @@ def register_pr_parser(subparsers: Any) -> None:
     view_parser.add_argument(
         "--diff-hunk-lines",
         type=int,
-        default=DEFAULT_DIFF_HUNK_LINES,
         help="max lines for each review diff hunk (<=0 means full)",
     )
     add_timeline_window_arguments(view_parser)
@@ -134,6 +136,7 @@ def register_pr_parser(subparsers: Any) -> None:
     )
     add_timeline_window_arguments(timeline_expand_parser)
     add_auto_collapse_author_argument(timeline_expand_parser)
+    timeline_expand_parser.add_argument("--actions", action="store_true", help="include inline action templates")
     timeline_expand_parser.set_defaults(handler=cmd_pr_timeline_expand)
 
     details_expand_parser = pr_subparsers.add_parser(
@@ -297,6 +300,7 @@ def register_pr_parser(subparsers: Any) -> None:
         help="extra unchanged lines before/after each hunk when available",
     )
     review_start_parser.add_argument("--max-hunks", type=int, default=40, help="maximum hunks to render")
+    review_start_parser.add_argument("--actions", action="store_true", help="include pinned review comment templates")
     review_start_parser.set_defaults(handler=cmd_pr_review_start)
 
     review_comment_parser = pr_subparsers.add_parser(
@@ -354,13 +358,16 @@ def _resolve_review_submit_body(args: Any) -> str:
 
 
 def cmd_pr_view(args: Any) -> int:
-    page_size = int(args.page_size)
+    page_size = DEFAULT_PAGE_SIZE if args.page_size is None else int(args.page_size)
     diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
     expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
     show = _parse_show_options(raw_values=list(getattr(args, "show", [])))
     timeline_window = _resolve_timeline_window(args)
     auto_collapse_authors = _resolve_auto_collapse_authors(args)
-    client = GitHubClient()
+    overview = use_overview(args, timeline_window)
+    if overview:
+        show = replace(show, timeline=False, threads=True)
+    client = GitHubClient(include_actions=show.actions)
     pager = TimelinePager(client)
 
     if args.json and not show.only_threads:
@@ -369,11 +376,11 @@ def cmd_pr_view(args: Any) -> int:
         raise RuntimeError("the thread index covers the entire PR, use --show timeline for time filters")
     direct = explicit_ref(args.pr, args.repo) if show.only_threads else None
     meta = None if direct else _resolve_pr_meta(client=client, args=args)
-    index = None
+    thread_index = None
     if show.threads:
         ref = meta.ref if meta else direct
         assert ref
-        index = fetch_thread_index(
+        thread_index = fetch_thread_index(
             ref,
             expected_head=meta.head_ref_oid if meta else None,
             show_resolved=expand.resolved,
@@ -383,9 +390,9 @@ def cmd_pr_view(args: Any) -> int:
         )
         if show.only_threads:
             if args.json:
-                print(json.dumps(index.to_dict(), ensure_ascii=False))
+                print(json.dumps(thread_index.to_dict(), ensure_ascii=False))
             else:
-                print("\n".join(index.render(standalone=True)))
+                print("\n".join(thread_index.render(standalone=True)))
             return 0
     assert meta
     if show.stack or show.mergeability:
@@ -393,11 +400,14 @@ def cmd_pr_view(args: Any) -> int:
     context = build_context_from_meta(
         meta=meta,
         page_size=page_size,
+        fetched_at=pager.fetched_at,
         auto_collapse_authors=auto_collapse_authors,
     )
     first_page: TimelinePage | None = None
     last_page: TimelinePage | None = None
-    shown_pages: set[int] = set()
+    recent = (
+        client.fetch_timeline_backward(meta.ref, DEFAULT_PAGE_SIZE, None, include_threads=False) if overview else None
+    )
 
     if show.timeline:
         context, first_page, last_page = pager.build_initial(
@@ -411,7 +421,10 @@ def cmd_pr_view(args: Any) -> int:
             diff_hunk_lines=diff_hunk_lines,
             auto_collapse_authors=auto_collapse_authors,
         )
-        shown_pages.add(1)
+
+    checks = CheckResults(())
+    if (show.checks or show.mergeability) and meta.state == "OPEN":
+        checks = client.fetch_checks(meta.ref, meta=meta)
 
     wrote_output = False
 
@@ -426,64 +439,41 @@ def cmd_pr_view(args: Any) -> int:
         wrote_output = True
 
     if show.meta:
-        print_block(render_frontmatter(context))
+        print_block(render_overview_header(meta, context.fetched_at) if overview else render_frontmatter(context))
     if show.stack:
         print_block(render_stack_section(context, show_absent=bool(getattr(args, "show", []))))
     if show.description:
-        print_block(render_description(context))
-    if index:
-        print_block(index.render(standalone=not show.meta))
+        print_block(render_description(context, preview=overview))
+    if recent:
+        print_block(render_recent(context, recent))
     if show.timeline:
         assert first_page is not None
-        print_block(["## Timeline"])
-        print_block(render_page(1, context, first_page))
-
-    if show.timeline and last_page is not None:
-        trailing_pages: list[tuple[int, TimelinePage]] = []
-        include_previous = context.total_pages > 2 and context.total_count % context.page_size != 0
-        if include_previous:
-            previous_page_number = context.total_pages - 1
-            previous_page = pager.fetch_page(
-                meta=meta,
-                context=context,
-                page=previous_page_number,
-                show_resolved_details=expand.resolved,
-                show_outdated_details=True,
-                show_minimized_details=expand.minimized,
-                show_details_blocks=expand.details,
-                diff_hunk_lines=diff_hunk_lines,
+        print_block(
+            render_history(
+                context,
+                first_page,
+                last_page,
+                lambda page: pager.fetch_page(
+                    meta,
+                    context,
+                    page,
+                    show_resolved_details=expand.resolved,
+                    show_outdated_details=True,
+                    diff_hunk_lines=diff_hunk_lines,
+                    show_minimized_details=expand.minimized,
+                    show_details_blocks=expand.details,
+                ),
             )
-            trailing_pages.append((previous_page_number, previous_page))
-            shown_pages.add(previous_page_number)
+        )
 
-        trailing_pages.append((context.total_pages, last_page))
-        shown_pages.add(context.total_pages)
-
-        first_trailing_page = min(page_number for page_number, _ in trailing_pages)
-        hidden_start = 2
-        hidden_end = first_trailing_page - 1
-        hidden_pages = list(range(hidden_start, hidden_end + 1)) if hidden_start <= hidden_end else []
-        print_block(render_hidden_gap(context, hidden_pages))
-        if hidden_pages:
-            print()
-        for index, (page_number, page_data) in enumerate(trailing_pages):
-            if index > 0:
-                print()
-            for line in render_page(page_number, context, page_data):
-                print(line)
-
-    if show.timeline:
-        print_block(render_expand_hints(context, shown_pages))
-    checks = CheckResults(())
-    if show.checks or show.mergeability:
-        checks = client.fetch_checks(meta.ref, meta=meta) if meta.state == "OPEN" else CheckResults(())
-    if show.checks:
+    if show.checks and (not overview or meta.state == "OPEN"):
         print_block(
             render_checks_section(
                 context=context,
                 checks=checks,
                 show_all=False,
                 is_open=(meta.state == "OPEN"),
+                head_shown=show.meta and bool(context.head_ref_oid),
             )
         )
     if show.actions:
@@ -494,20 +484,23 @@ def cmd_pr_view(args: Any) -> int:
                 include_manage=show.actions,
             )
         )
-    if show.mergeability:
+    if show.mergeability and (not overview or meta.state == "OPEN"):
         print_block(
             render_mergeability_section(
                 context=context,
                 checks=checks.items,
                 requirements_known=checks.requirements_known if checks.required_base_ref else None,
+                include_actions=show.actions,
             )
         )
 
+    if thread_index:
+        print_block(thread_index.render(standalone=not show.meta))
     return 0
 
 
 def cmd_pr_timeline_expand(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=args.actions)
     pager = TimelinePager(client)
     diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
     expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
@@ -537,7 +530,7 @@ def cmd_pr_timeline_expand(args: Any) -> int:
 
 
 def cmd_pr_details_expand(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=False)
     pager = TimelinePager(client)
     context, meta = _resolve_context_and_meta(
         client=client,
@@ -668,7 +661,7 @@ def cmd_pr_thread_expand(args: Any) -> int:
 
 
 def cmd_pr_checks(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=False)
     meta = _resolve_pr_meta(client=client, args=args)
     context = build_context_from_meta(meta=meta, page_size=DEFAULT_PAGE_SIZE)
     checks = client.fetch_checks(meta.ref, meta=meta) if meta.state == "OPEN" or args.all else CheckResults(())
@@ -799,7 +792,7 @@ def cmd_pr_comment_expand(args: Any) -> int:
 
 
 def cmd_pr_review_start(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=False)
     meta = _resolve_pr_meta(client=client, args=args)
     pinned_head = _validate_pr_head_snapshot(meta=meta, requested_head=_resolve_requested_head(args))
     file_selection_raw = _resolve_review_start_files(args)
@@ -910,9 +903,10 @@ def cmd_pr_review_start(args: Any) -> int:
     range_template_cmd = display_command_with(
         f"pr review-comment --path '<path>' --start-line <start_line> --line <line> --side RIGHT --body-file '<review_comment.md>'{head_flag} --pr {meta.ref.number} --repo {repo}"
     )
-    print(f"Comment template: `{comment_template_cmd}`")
-    print(f"Multi-line template: `{range_template_cmd}`")
-    if total_hunks_on_page > 0:
+    if args.actions:
+        print(f"Comment template: `{comment_template_cmd}`")
+        print(f"Multi-line template: `{range_template_cmd}`")
+    if total_hunks_on_page > 0 and args.actions:
         print("Use the L#### / R#### labels from the numbered diff below as --line values.")
         print("For a continuous multi-line range on the same side, add --start-line <start_line>.")
     print()
@@ -923,7 +917,7 @@ def cmd_pr_review_start(args: Any) -> int:
 
     thread_summaries = client.fetch_review_thread_summaries(meta.ref)
     if thread_summaries:
-        thread_template_cmd = display_command_with(f"pr thread-expand <thread_id> --pr {meta.ref.number} --repo {repo}")
+        thread_template_cmd = display_command_with("read <PRRT_id>")
         print(f"Thread detail: `{thread_template_cmd}`")
         print()
 
@@ -1607,7 +1601,7 @@ def _validate_pr_head_snapshot(*, meta: PullRequestMeta, requested_head: str | N
     refresh_cmd = display_command_with(f"pr review-start --pr {meta.ref.number} --repo {repo}")
     raise RuntimeError(
         f"stale review snapshot: requested --head {requested_head}, current head is {current_head}. "
-        f"Rerun `{refresh_cmd}` to refresh the snapshot."
+        f"Refresh with `{refresh_cmd}`."
     )
 
 

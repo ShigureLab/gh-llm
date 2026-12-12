@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import quote, urlparse
 from uuid import UUID
 
-from gh_llm.commands.options import format_timeline_window_marker
+from gh_llm.commands.options import explicit_ref, format_timeline_window_marker
 from gh_llm.connections import collect_nodes
 from gh_llm.diagnostics import GhCommandError, looks_like_transport_error
 from gh_llm.invocation import display_command, display_command_with
@@ -30,6 +30,7 @@ from gh_llm.models import (
     RepoDocument,
     RepoPreflight,
     ReviewCommentSummary,
+    ReviewPart,
     ReviewThreadSummary,
     StackEntry,
     TimelineEvent,
@@ -701,6 +702,12 @@ query($owner:String!,$name:String!,$number:Int!,$after:String){
 }
 """.strip()
 
+PULL_REQUEST_READ_FIELDS = """
+  number title url author{login} state isDraft body updatedAt changedFiles
+  labels(first:100){nodes{name}} reactionGroups{content users{totalCount}}
+  mergeStateStatus mergeable headRef{name}
+"""
+
 PULL_REQUEST_ACTIONS_META_QUERY = """
 query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
@@ -710,6 +717,7 @@ query($owner:String!,$name:String!,$number:Int!){
     pullRequest(number:$number){
       id
       merged
+      SUMMARY_FIELDS
       STACK_MEMBERSHIP_FIELDS
       reviewDecision
       baseRefName
@@ -822,13 +830,21 @@ def _parse_check_item(node: dict[str, object]) -> CheckItem | None:
 
 
 class GitHubClient:
-    def __init__(self) -> None:
+    def __init__(self, *, include_actions: bool = True) -> None:
+        self._include_actions = include_actions
         self._file_lines_cache: dict[tuple[str, str, str, str], tuple[str, ...] | None] = {}
         self._review_threads_raw_cache: dict[tuple[str, str, int], tuple[dict[str, object], ...]] = {}
         self._review_threads_cache: dict[tuple[str, str, int], dict[str, list[dict[str, object]]]] = {}
         self._viewer_login: str | None = None
 
-    def resolve_pull_request(self, selector: str | None, repo: str | None) -> PullRequestMeta:
+    def _pull_request_fields(self, selector: str | None, repo: str | None) -> dict[str, object]:
+        direct = explicit_ref(selector, repo)
+        if direct and not self._include_actions:
+            payload = self._fetch_pull_request_actions_meta(direct, include_summary=True)
+            if payload.get("number") != direct.number:
+                raise RuntimeError("mismatched PR number in metadata")
+            return payload
+
         fields = [
             "number",
             "title",
@@ -843,8 +859,9 @@ class GitHubClient:
             "reactionGroups",
             "mergeStateStatus",
             "mergeable",
-            "commits",
         ]
+        if self._include_actions:
+            fields.append("commits")
         cmd = ["gh", "pr", "view"]
         if selector:
             cmd.append(selector)
@@ -858,6 +875,12 @@ class GitHubClient:
             backoff_base_seconds=GRAPHQL_BACKOFF_BASE_SECONDS,
             backoff_max_seconds=GRAPHQL_BACKOFF_MAX_SECONDS,
         )
+        owner, name = _parse_owner_repo(str(payload.get("url") or ""))
+        ref = PullRequestRef(owner, name, _as_int(payload.get("number"), context="number"))
+        return {**payload, **self._fetch_pull_request_actions_meta(ref)}
+
+    def resolve_pull_request(self, selector: str | None, repo: str | None) -> PullRequestMeta:
+        payload = self._pull_request_fields(selector, repo)
         number = _as_int(payload.get("number"), context="number")
         title = _as_optional_str(payload.get("title")) or ""
         url = _as_optional_str(payload.get("url")) or ""
@@ -872,25 +895,27 @@ class GitHubClient:
 
         owner, name = _parse_owner_repo(url)
         ref = PullRequestRef(owner=owner, name=name, number=number)
-        if self._viewer_login is None:
+        if self._include_actions and self._viewer_login is None:
             self._viewer_login = self._get_viewer_login()
-        can_edit_body = author == (self._viewer_login or "")
-        pr_meta = self._fetch_pull_request_actions_meta(ref)
-        pr_node_id = _as_optional_str(pr_meta.get("id"))
-        is_merged = bool(pr_meta.get("merged"))
-        head_ref_name = _as_optional_str(pr_meta.get("headRefName"))
-        base_ref_name = _as_optional_str(pr_meta.get("baseRefName"))
-        base_ref_oid = _as_optional_str(pr_meta.get("baseRefOid"))
-        head_repo_obj = _as_dict_optional(pr_meta.get("headRepository"))
+        can_edit_body = self._include_actions and author == self._viewer_login
+        pr_node_id = _as_optional_str(payload.get("id"))
+        is_merged = bool(payload.get("merged"))
+        head_ref_name = _as_optional_str(payload.get("headRefName"))
+        base_ref_name = _as_optional_str(payload.get("baseRefName"))
+        base_ref_oid = _as_optional_str(payload.get("baseRefOid"))
+        head_repo_obj = _as_dict_optional(payload.get("headRepository"))
         head_repo = _as_optional_str(head_repo_obj.get("nameWithOwner")) if head_repo_obj else None
-        head_ref_oid = _as_optional_str(pr_meta.get("headRefOid"))
+        head_ref_oid = _as_optional_str(payload.get("headRefOid"))
         head_ref_deleted: bool | None = None
         if state in {"CLOSED", "MERGED"}:
-            head_ref_deleted = self._is_head_ref_deleted(head_repo=head_repo, head_ref_name=head_ref_name)
+            if "headRef" in payload:
+                head_ref_deleted = payload["headRef"] is None
+            else:
+                head_ref_deleted = self._is_head_ref_deleted(head_repo=head_repo, head_ref_name=head_ref_name)
         merge_state_status = _as_optional_str(payload.get("mergeStateStatus"))
         mergeable = _as_optional_str(payload.get("mergeable"))
-        review_decision = _as_optional_str(pr_meta.get("reviewDecision"))
-        base_ref = _as_dict_optional(pr_meta.get("baseRef"))
+        review_decision = _as_optional_str(payload.get("reviewDecision"))
+        base_ref = _as_dict_optional(payload.get("baseRef"))
         bp_obj = _as_dict_optional(base_ref.get("branchProtectionRule")) if base_ref is not None else None
         bp = _as_dict_optional(bp_obj)
         requires_approving_reviews = None if bp is None else bool(bp.get("requiresApprovingReviews"))
@@ -901,10 +926,10 @@ class GitHubClient:
                 required_approving_review_count = raw_required_count
         requires_code_owner_reviews = None if bp is None else bool(bp.get("requiresCodeOwnerReviews"))
         requires_status_checks = None if bp is None else bool(bp.get("requiresStatusChecks"))
-        approved_review_count = _count_approved_reviewers(_as_dict_optional(pr_meta.get("reviews")))
-        merge_commit_allowed = _as_optional_bool(pr_meta.get("mergeCommitAllowed"))
-        squash_merge_allowed = _as_optional_bool(pr_meta.get("squashMergeAllowed"))
-        rebase_merge_allowed = _as_optional_bool(pr_meta.get("rebaseMergeAllowed"))
+        approved_review_count = _count_approved_reviewers(_as_dict_optional(payload.get("reviews")))
+        merge_commit_allowed = _as_optional_bool(payload.get("mergeCommitAllowed"))
+        squash_merge_allowed = _as_optional_bool(payload.get("squashMergeAllowed"))
+        rebase_merge_allowed = _as_optional_bool(payload.get("rebaseMergeAllowed"))
         co_author_trailers = tuple(_extract_co_author_trailers(payload))
         return PullRequestMeta(
             ref=ref,
@@ -941,8 +966,8 @@ class GitHubClient:
             rebase_merge_allowed=rebase_merge_allowed,
             co_author_trailers=co_author_trailers,
             conflict_files=(),
-            stack=_parse_stack_membership(pr_meta),
-            stack_supported=pr_meta.get("stack_supported") is not False,
+            stack=_parse_stack_membership(payload),
+            stack_supported=payload.get("stack_supported") is not False,
         )
 
     def fetch_pull_request_stack(self, meta: PullRequestMeta) -> PullRequestMeta:
@@ -1042,9 +1067,9 @@ class GitHubClient:
 
         owner, name = _parse_owner_repo(url)
         ref = PullRequestRef(owner=owner, name=name, number=number)
-        if self._viewer_login is None:
+        if self._include_actions and self._viewer_login is None:
             self._viewer_login = self._get_viewer_login()
-        can_edit_body = author == (self._viewer_login or "")
+        can_edit_body = self._include_actions and author == self._viewer_login
         return PullRequestMeta(
             ref=ref,
             title=title,
@@ -1329,7 +1354,7 @@ query($owner:String!,$name:String!,$after:String){
             show_details_blocks=show_details_blocks,
             review_threads_window=review_threads_window,
             diff_hunk_lines=diff_hunk_lines,
-            viewer_login=self._viewer_login or "",
+            viewer_login=self._viewer_login,
             subject_kind=kind,
         )
 
@@ -1347,6 +1372,7 @@ query($owner:String!,$name:String!,$after:String){
         review_threads_window: int | None = 10,
         diff_hunk_lines: int | None = DEFAULT_REVIEW_DIFF_HUNK_LINES,
         kind: str = "pr",
+        include_threads: bool = True,
     ) -> TimelinePage:
         variables: dict[str, str | int] = {
             "owner": ref.owner,
@@ -1362,7 +1388,9 @@ query($owner:String!,$name:String!,$after:String){
             threads_by_review: dict[str, list[dict[str, object]]] = {}
         else:
             connection = _run_graphql_connection(BACKWARD_TIMELINE_QUERY, variables, subject_key="pullRequest")
-            threads_by_review = self._get_review_threads_by_review(ref) if _has_review(connection) else {}
+            threads_by_review = (
+                self._get_review_threads_by_review(ref) if include_threads and _has_review(connection) else {}
+            )
         return _parse_timeline_page(
             connection,
             ref=ref,
@@ -1374,7 +1402,7 @@ query($owner:String!,$name:String!,$after:String){
             show_details_blocks=show_details_blocks,
             review_threads_window=review_threads_window,
             diff_hunk_lines=diff_hunk_lines,
-            viewer_login=self._viewer_login or "",
+            viewer_login=self._viewer_login,
             subject_kind=kind,
         )
 
@@ -2200,20 +2228,23 @@ mutation($id:ID!,$body:String!){
             raise RuntimeError("failed to resolve pull request node id")
         return pr_id
 
-    def _fetch_pull_request_actions_meta(self, ref: PullRequestRef) -> dict[str, object]:
+    def _fetch_pull_request_actions_meta(
+        self, ref: PullRequestRef, *, include_summary: bool = False
+    ) -> dict[str, object]:
+        query = PULL_REQUEST_ACTIONS_META_QUERY.replace(
+            "SUMMARY_FIELDS", PULL_REQUEST_READ_FIELDS if include_summary else ""
+        )
         variables = {"owner": ref.owner, "name": ref.name, "number": ref.number}
         stack_supported = True
         try:
-            payload = _run_graphql_payload(PULL_REQUEST_ACTIONS_META_QUERY, variables)
+            payload = _run_graphql_payload(query, variables)
         except GhCommandError as error:
             if not re.search(
                 r"Field ['\"](?:stack|stackEntry)['\"] doesn't exist on type ['\"]PullRequest['\"]", str(error)
             ):
                 raise
             stack_supported = False
-            payload = _run_graphql_payload(
-                PULL_REQUEST_ACTIONS_META_QUERY.replace(STACK_MEMBERSHIP_FIELDS, ""), variables
-            )
+            payload = _run_graphql_payload(query.replace(STACK_MEMBERSHIP_FIELDS, ""), variables)
         data_obj = _as_dict(payload.get("data"), context="graphql data")
         repo_obj = _as_dict(data_obj.get("repository"), context="repository")
         pr_obj = _as_dict(repo_obj.get("pullRequest"), context="pullRequest")
@@ -2646,7 +2677,7 @@ def _parse_timeline_page(
     show_details_blocks: bool,
     review_threads_window: int | None,
     diff_hunk_lines: int | None,
-    viewer_login: str,
+    viewer_login: str | None,
     subject_kind: str = "pr",
 ) -> TimelinePage:
     # Only the unbounded first/last query supplies the size of the whole selected
@@ -2698,7 +2729,7 @@ def _parse_node(
     show_details_blocks: bool,
     review_threads_window: int | None,
     diff_hunk_lines: int | None,
-    viewer_login: str,
+    viewer_login: str | None,
     subject_kind: str,
 ) -> TimelineEvent | None:
     typename = str(node.get("__typename") or "")
@@ -2761,7 +2792,7 @@ def _parse_node(
                     threads_for_review.get(review_id, [])
                 ),
             )
-        full_review, resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count = _build_review_text(
+        parts, resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count = _build_review_parts(
             node=node,
             ref=ref,
             state=state,
@@ -2783,13 +2814,13 @@ def _parse_node(
         )
         # Review content already uses structured folding (thread window, hidden comments, diff hunk window).
         # Avoid additional character-level clipping that can cut a thread in the middle.
-        summary = full_review
-        is_truncated = False
+        full_review = "\n".join(part.text for part in parts)
         return TimelineEvent(
             timestamp=_parse_datetime(_as_optional_str(node.get("submittedAt"))),
             kind=f"review/{state.lower()}",
             actor=_get_actor_display(author),
-            summary=summary,
+            summary=full_review,
+            review_parts=parts,
             source_id=review_id,
             actor_login=actor_login,
             full_text=full_review,
@@ -3200,7 +3231,7 @@ def _first_non_empty_line(text: str | None) -> str | None:
     return None
 
 
-def _build_review_text(
+def _build_review_parts(
     node: dict[str, object],
     ref: PullRequestRef,
     state: str,
@@ -3213,8 +3244,8 @@ def _build_review_text(
     show_details_blocks: bool,
     review_threads_window: int | None,
     diff_hunk_lines: int | None,
-    viewer_login: str,
-) -> tuple[str, int, bool, int]:
+    viewer_login: str | None,
+) -> tuple[tuple[ReviewPart, ...], int, bool, int]:
     body = (_as_optional_str(node.get("body")) or "").strip()
     details_collapsed_count = 0
     if not show_details_blocks:
@@ -3225,8 +3256,7 @@ def _build_review_text(
         timeline_window,
     ) or _comment_edit_matches_timeline_window(node, timeline_window)
     total_count = 0
-    detail_lines: list[str] = []
-    thread_blocks: list[list[str]] = []
+    thread_blocks: list[ReviewPart] = []
     thread_visible_counts: list[int] = []
     resolved_hidden_count = 0
     rendered_comments = 0
@@ -3268,7 +3298,7 @@ def _build_review_text(
                 matching_comment_count=matching_comment_count,
             )
         )
-        thread_blocks.append(thread_lines)
+        thread_blocks.append(ReviewPart("\n".join(thread_lines), thread_id, rendered_thread_index))
         thread_visible_counts.append(visible_comments)
         rendered_comments += visible_comments
         has_clipped_diff_hunk = has_clipped_diff_hunk or thread_has_clipped_diff_hunk
@@ -3291,36 +3321,25 @@ def _build_review_text(
             expand_hidden_cmd = display_command_with(
                 f"pr review-expand {review_id} --threads {hidden_start}-{hidden_end} --pr {ref.number} --repo {ref.owner}/{ref.name}"
             )
-            detail_lines.extend(_flatten_thread_blocks(thread_blocks[:prefix_count]))
-            detail_lines.extend(
-                [
-                    "---",
-                    f"Hidden conversations: {hidden_label} ({hidden_threads} hidden)",
-                    f"⏎ run `{expand_hidden_cmd}` to load hidden conversations only.",
-                    f"⏎ run `{expand_cmd}` to load all conversations.",
-                    "---",
-                ]
+            gap = ReviewPart(
+                f"---\nHidden conversations: {hidden_label} ({hidden_threads} hidden)\n"
+                f"⏎ run `{expand_hidden_cmd}` to load hidden conversations only.\n"
+                f"⏎ run `{expand_cmd}` to load all conversations.\n---"
             )
-            detail_lines.extend(_flatten_thread_blocks(thread_blocks[-suffix_count:]))
-        else:
-            detail_lines.extend(_flatten_thread_blocks(thread_blocks))
-    else:
-        detail_lines.extend(_flatten_thread_blocks(thread_blocks))
+            thread_blocks = [*thread_blocks[:prefix_count], gap, *thread_blocks[-suffix_count:]]
 
-    chunks: list[str] = []
+    chunks: list[ReviewPart] = []
     if body:
-        chunks.append(body)
+        chunks.append(ReviewPart(body))
     if total_count > 0:
-        chunks.append(f"Review comments ({shown_comments}/{total_count} shown):")
-        if detail_lines:
-            chunks.extend(detail_lines)
+        chunks.append(ReviewPart(f"Review comments ({shown_comments}/{total_count} shown):"))
+        chunks.extend(thread_blocks)
     elif threads_for_review:
-        chunks.append("Review comments (0/0 shown):")
-        chunks.append("(review threads exist but contain no comment nodes)")
+        chunks.append(ReviewPart("Review comments (0/0 shown):\n(review threads exist but contain no comment nodes)"))
 
     if not chunks:
-        return f"review state: {state.lower()}", resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count
-    return "\n".join(chunks), resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count
+        chunks.append(ReviewPart(f"review state: {state.lower()}"))
+    return tuple(chunks), resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count
 
 
 def _render_review_thread_block(
@@ -3330,7 +3349,7 @@ def _render_review_thread_block(
     thread_index: int,
     comments: list[object],
     ref: PullRequestRef,
-    viewer_login: str,
+    viewer_login: str | None,
     show_outdated_details: bool,
     show_minimized_details: bool,
     show_details_blocks: bool,
@@ -3343,6 +3362,8 @@ def _render_review_thread_block(
     if force_full_context and timeline_window is not None and timeline_window.active:
         noun = "update" if matching_comment_count == 1 else "updates"
         header += f" ({matching_comment_count} {noun} in selected window; thread kept for context)"
+    if is_resolved:
+        header += " [resolved]"
     lines = [header]
     visible_comments = 0
     minimized_hidden_count = 0
@@ -3385,6 +3406,8 @@ def _render_review_thread_block(
         visible_comments += 1
         has_clipped_diff_hunk = has_clipped_diff_hunk or comment_has_clipped_diff_hunk
         details_collapsed_count += comment_details_collapsed_count
+    if viewer_login is None:
+        return lines, visible_comments, has_clipped_diff_hunk, details_collapsed_count
     reply_cmd = display_command_with(
         f"pr thread-reply {thread_id} --body '<reply>' --pr {ref.number} --repo {ref.owner}/{ref.name}"
     )
@@ -3427,13 +3450,6 @@ def _build_review_minimized_summary(
     if count == 0:
         return 0, None
     return count, ", ".join(sorted(reasons))
-
-
-def _flatten_thread_blocks(blocks: list[list[str]]) -> list[str]:
-    merged: list[str] = []
-    for block in blocks:
-        merged.extend(block)
-    return merged
 
 
 def _collect_review_comment_timestamps(threads_for_review: list[dict[str, object]]) -> tuple[datetime, ...]:
@@ -3520,7 +3536,7 @@ def _render_review_comment_block(
     *,
     include_diff_hunk: bool = True,
     ref: PullRequestRef,
-    viewer_login: str,
+    viewer_login: str | None,
     show_details_blocks: bool,
     diff_hunk_lines: int | None,
     timeline_window: TimelineWindow | None = None,
@@ -3775,7 +3791,10 @@ def _extract_co_author_trailers(payload: dict[str, object]) -> list[str]:
 
 def _extract_label_names(payload: dict[str, object]) -> list[str]:
     out: list[str] = []
-    for label in _as_list(payload.get("labels")):
+    labels = payload.get("labels")
+    if isinstance(labels, dict):
+        labels = labels.get("nodes")
+    for label in _as_list(labels):
         label_dict = _as_dict_optional(label)
         if label_dict is None:
             continue

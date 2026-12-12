@@ -88,6 +88,8 @@ def build_context_from_meta(
 class TimelinePager:
     def __init__(self, client: GitHubClient) -> None:
         self._client = client
+        # Capture the checkpoint before metadata and thread reads can race a new reply.
+        self.fetched_at = current_timestamp_utc()
 
     def build_initial(
         self,
@@ -106,7 +108,7 @@ class TimelinePager:
     ) -> tuple[TimelineContext, TimelinePage, TimelinePage | None]:
         _validate_page_size(page_size)
         window = TimelineWindow() if timeline_window is None else timeline_window
-        fetched_at = current_timestamp_utc()
+        fetched_at = self.fetched_at
 
         if window.active:
             return self._build_filtered_initial(

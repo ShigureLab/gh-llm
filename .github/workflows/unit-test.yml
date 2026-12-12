@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
@@ -43,6 +45,12 @@ jobs:
       - name: unit test
         run: |
           just ci-test
+
+      - name: Check reading evidence and compare costs with the base commit
+        if: matrix.python-version == '3.14'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'HEAD^' }}
+        run: just eval --baseline "$BASE"
 
       - name: e2e extension entrypoint
         env:
