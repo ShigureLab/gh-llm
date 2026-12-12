@@ -13,6 +13,7 @@ from urllib.parse import quote, urlparse
 from uuid import UUID
 
 from gh_llm.commands.options import format_timeline_window_marker
+from gh_llm.connections import collect_nodes
 from gh_llm.diagnostics import GhCommandError, looks_like_transport_error
 from gh_llm.invocation import display_command, display_command_with
 from gh_llm.models import (
@@ -490,41 +491,30 @@ query($owner:String!,$name:String!,$number:Int!,$pageSize:Int!,$before:String){
 }
 """.strip()
 
+REVIEW_COMMENT_FIELDS = """
+  id url path body line originalLine startLine originalStartLine diffHunk
+  createdAt lastEditedAt outdated isMinimized minimizedReason
+  author{login ... on User{name}} reactionGroups{content users{totalCount}}
+  pullRequestReview{id}
+"""
+REVIEW_COMMENTS = """
+  totalCount pageInfo{hasNextPage endCursor}
+  nodes{FIELDS}
+""".replace("FIELDS", REVIEW_COMMENT_FIELDS)
+
 REVIEW_THREADS_QUERY = """
 query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
+      headRefOid
       reviewThreads(first:100,after:$after){
-        pageInfo{hasNextPage endCursor}
-        nodes{
-          id
-          isResolved
-          comments(first:100){
-            nodes{
-              id
-              path
-              body
-              line
-              originalLine
-              startLine
-              originalStartLine
-              diffHunk
-              createdAt
-              lastEditedAt
-              outdated
-              isMinimized
-              minimizedReason
-              author{login ... on User{name}}
-              reactionGroups{content users{totalCount}}
-              pullRequestReview{id}
-            }
-          }
-        }
+        totalCount pageInfo{hasNextPage endCursor}
+        nodes{id isResolved comments(first:100){FIELDS}}
       }
     }
   }
 }
-""".strip()
+""".replace("FIELDS", REVIEW_COMMENTS).strip()
 
 CHECKS_QUERY = """
 query($owner:String!,$name:String!,$number:Int!,$after:String){
@@ -1430,48 +1420,25 @@ query($owner:String!,$name:String!,$after:String){
         if cached is not None:
             return cached
 
-        threads: list[dict[str, object]] = []
-        after: str | None = None
-        while True:
-            variables: dict[str, str | int] = {
-                "owner": ref.owner,
-                "name": ref.name,
-                "number": ref.number,
-            }
-            if after is not None:
+        head = None
+
+        def fetch(after: str | None) -> dict[str, object]:
+            nonlocal head
+            variables: dict[str, str | int] = {"owner": ref.owner, "name": ref.name, "number": ref.number}
+            if after:
                 variables["after"] = after
             payload = _run_graphql_payload(REVIEW_THREADS_QUERY, variables)
-            data_obj = _as_dict(payload.get("data"), context="graphql data")
-            repo_obj = _as_dict(data_obj.get("repository"), context="repository")
-            pr_obj = _as_dict(repo_obj.get("pullRequest"), context="pullRequest")
-            threads_obj = _as_dict(pr_obj.get("reviewThreads"), context="reviewThreads")
+            data = _as_dict(payload.get("data"), context="graphql data")
+            repo = _as_dict(data.get("repository"), context="repository")
+            pr = _as_dict(repo.get("pullRequest"), context="pullRequest")
+            if head and head != pr.get("headRefOid"):
+                raise RuntimeError("PR changed while reading review threads, retry the read")
+            head = _as_optional_str(pr.get("headRefOid"))
+            return _as_dict(pr.get("reviewThreads"), context="reviewThreads")
 
-            for raw_thread in _as_list(threads_obj.get("nodes")):
-                thread = _as_dict(raw_thread, context="reviewThread")
-                thread_id = _as_optional_str(thread.get("id")) or ""
-                is_resolved = bool(thread.get("isResolved"))
-                comments_obj = _as_dict_optional(thread.get("comments"))
-                if comments_obj is None:
-                    continue
-                comments = [
-                    _as_dict(raw_comment, context="reviewThread comment")
-                    for raw_comment in _as_list(comments_obj.get("nodes"))
-                ]
-                if not comments:
-                    continue
-                threads.append(
-                    {
-                        "id": thread_id,
-                        "isResolved": is_resolved,
-                        "comments": comments,
-                    }
-                )
-
-            page_info = _as_dict(threads_obj.get("pageInfo"), context="reviewThreads pageInfo")
-            has_next = bool(page_info.get("hasNextPage"))
-            after = _as_optional_str(page_info.get("endCursor"))
-            if not has_next:
-                break
+        threads = collect_nodes(fetch, name="review threads")
+        for thread in threads:
+            thread["comments"] = complete_thread_comments(thread, expected_head=head)
 
         result = tuple(threads)
         self._review_threads_raw_cache[key] = result
@@ -2356,6 +2323,34 @@ mutation($id:ID!,$body:String!){
             head_ref_name=meta.head_ref_name,
             head_ref_oid=meta.head_ref_oid,
         )
+
+
+def read_node(node_id: str, kind: str, fields: str, *, after: str | None = None) -> dict[str, object]:
+    variables: dict[str, str | int] = {"id": node_id}
+    if after:
+        variables["after"] = after
+    cursor = ",$after:String" if "after:$after" in fields else ""
+    query = f"query($id:ID!{cursor}){{node(id:$id){{__typename ... on {kind}{{id {fields}}}}}}}"
+    payload = _run_graphql_payload(query, variables)
+    data = _as_dict(payload.get("data"), context="data")
+    node = _as_dict_optional(data.get("node"))
+    if payload.get("errors") or not node or node.get("__typename") != kind or node.get("id") != node_id:
+        raise RuntimeError(f"{kind} {node_id} not found or incomplete")
+    return node
+
+
+def complete_thread_comments(thread: dict[str, object], *, expected_head: str | None) -> list[dict[str, object]]:
+    def fetch(after: str | None) -> dict[str, object]:
+        page = thread
+        if after:
+            fields = "pullRequest{headRefOid} comments(first:100,after:$after){" + REVIEW_COMMENTS + "}"
+            page = read_node(str(thread["id"]), "PullRequestReviewThread", fields, after=after)
+            pr = _as_dict(page.get("pullRequest"), context="pullRequest")
+            if expected_head and expected_head != pr.get("headRefOid"):
+                raise RuntimeError("PR changed while reading replies, retry the read")
+        return _as_dict(page.get("comments"), context="review thread comments")
+
+    return collect_nodes(fetch, name="review comments")
 
 
 def _first_non_empty_comment_path(comments: list[dict[str, object]]) -> str | None:

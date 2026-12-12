@@ -242,6 +242,17 @@ class Replay:
             payload = {key: data.get(key) for key in cmd[cmd.index("--json") + 1].split(",")}
         elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/pulls/{PR_NUMBER}/files?"):
             payload = [{"filename": "src/lib.py", "status": "modified", "additions": 1, "deletions": 1, "patch": PATCH}]
+        elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/pulls/comments/"):
+            node = self.node("PRRC_" + cmd[2].split("/")[-1])
+            assert node
+            payload = {"node_id": node["id"], "html_url": node["url"]}
+        elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/issues/comments/"):
+            node = self.node(f"IC_{int(cmd[2].split('/')[-1]):03}")
+            assert node
+            payload = {"node_id": node["id"], "html_url": node["url"]}
+        elif cmd[:2] == ["gh", "api"] and cmd[2].startswith(f"repos/{REPO}/pulls/{PR_NUMBER}/reviews/"):
+            number = int(cmd[2].split("/")[-1])
+            payload = {"node_id": f"PRR_{number:03}", "html_url": f"{PR_URL}#pullrequestreview-{number}"}
         else:
             raise AssertionError(f"unexpected command: {cmd[:3]}")
         return subprocess.CompletedProcess(cmd, 0, json.dumps(payload, ensure_ascii=False), "")
@@ -250,8 +261,18 @@ class Replay:
         if not query.lstrip().startswith("query") or "mutation" in query:
             raise AssertionError("only read queries are allowed")
         query = re.sub(r"\s*([:()])\s*", r"\1", query)
-        if "node(id:" in query:
-            return {"data": {"node": self.node(params["id"])}}
+
+        def read_node(node_id: str) -> Node | None:
+            node = self.node(node_id, params.get("after", ""))
+            if node and "comments" in node and "comments(" in query:
+                return {**node, "comments": requested_page(query, params, "comments", node["comments"])}
+            return node
+
+        if match := re.search(r"\bnode\(id:\$(\w+)", query):
+            return {"data": {"node": read_node(params[match[1]])}}
+        if match := re.search(r"\bnodes\(ids:\[([^\]]*)\]", query):
+            keys = re.findall(r"\$(\w+)", match[1])
+            return {"data": {"nodes": [read_node(params[key]) for key in keys]}}
         if "ref(qualifiedName:" in query:
             return {"data": {"repository": {"ref": None}}}
         pr = self.pr.copy()
@@ -292,5 +313,24 @@ class Replay:
             }
         }
 
-    def node(self, node_id: str) -> Node | None:
-        return next((event for event in self.events if event["id"] == node_id), None)
+    def node(self, node_id: str, after: str = "") -> Node | None:
+        matches = []
+        for row in self.threads:
+            if row["id"] == node_id:
+                return {**row, "pullRequest": self.pr}
+            for i, message in enumerate(row["comments"]):
+                root = {"id": row["comments"][0]["id"]} if i else None
+                if message["id"] == node_id:
+                    return {**message, "pullRequest": self.pr, "replyTo": root}
+                if message["pullRequestReview"]["id"] == node_id:
+                    matches.append({**message, "replyTo": root})
+        event = next((event for event in self.events if event["id"] == node_id), None)
+        if event and event["__typename"] == "PullRequestReview":
+            number = int(node_id.split("_")[-1])
+            return {
+                **event,
+                "url": f"{PR_URL}#pullrequestreview-{number}",
+                "pullRequest": self.pr,
+                "comments": matches,
+            }
+        return event

@@ -124,7 +124,9 @@ class Location:
         elif self.line or self.original_line:
             start = self.start_line if self.line else self.original_start_line
             side = self.side or "?"
-            span = f"{(self.start_side or side)[0]}{start}-" if start else ""
+            start_side = self.start_side or side
+            distinct = start != (self.line or self.original_line) or start_side != side
+            span = f"{start_side[0]}{start}-" if start and distinct else ""
             where += f":{span}{side[0]}{self.line or self.original_line}"
             if not self.line:
                 where += " [original]"
@@ -193,7 +195,7 @@ class ThreadIndex:
             if row.latest:
                 lines.append(f"  ↳ {row.latest}")
         if self.threads:
-            lines.append(display_command_with(f"pr thread-expand <id> --pr {self.number} --repo {self.repo}"))
+            lines.append(display_command_with("read <PRRT_id>"))
         return lines
 
 

@@ -51,6 +51,22 @@ def test_replay_respects_requested_sizes_and_cursor_variables() -> None:
     assert [node["id"] for node in following["nodes"]] == [replay.threads[2]["id"]]
 
 
+def test_replay_honors_aliased_and_batched_comment_pages() -> None:
+    replay = Replay("many")
+    query = """query { repository { pullRequest(number: 20) {
+        reviewThreads(first:1) { nodes { tail:comments(last:2) { nodes { id } } } }
+    } } }"""
+    threads = replay.graphql(query, {})["data"]["repository"]["pullRequest"]["reviewThreads"]
+    assert threads["nodes"][0]["tail"]["nodes"] == replay.threads[0]["comments"][-2:]
+    query = """query { nodes(ids:[$second, $first]) {
+        ... on PullRequestReviewThread { id comments(first:$size) { nodes { id } } }
+    } }"""
+    params = {"first": replay.threads[0]["id"], "second": replay.threads[1]["id"], "size": "1"}
+    nodes = replay.graphql(query, params)["data"]["nodes"]
+    assert [node["id"] for node in nodes] == [params["second"], params["first"]]
+    assert len(nodes[1]["comments"]["nodes"]) == 1
+
+
 def test_evidence_uses_responses_and_cost_includes_commands() -> None:
     task = Task("test", "Read something", "small", (f"{PR} --show meta",), ("--show meta",))
     result, trace = measure(task, count_tokens=len)
