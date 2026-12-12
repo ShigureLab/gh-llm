@@ -10,7 +10,7 @@ from gh_llm.models import PullRequestRef
 from gh_llm.threads import THREAD_FIELDS, Location, fetch_thread_nodes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from gh_llm.connections import Node
 
@@ -23,9 +23,9 @@ _REVIEW = (
     + """
   state submittedAt
   comments(first:100,after:$after){
-    totalCount pageInfo{hasNextPage endCursor} nodes{id replyTo{id}}
+    totalCount pageInfo{hasNextPage endCursor} nodes{replyTo{id} COMMENT_FIELDS}
   }
-"""
+""".replace("COMMENT_FIELDS", api.REVIEW_COMMENT_FIELDS)
 )
 _LINK = re.compile(
     r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(pull|issues)/([1-9][0-9]*)"
@@ -85,11 +85,11 @@ def cmd_read(target: str, run: Callable[[list[str]], int]) -> int:
     elif kind == "PullRequestReviewThread":
         node = api.read_node(target, kind, _THREAD)
         ref, head = _subject(node)
-        lines = [_header(ref, head), *_thread_lines(node, head)]
+        lines = [_header(ref, head), *_thread_lines(node, api.complete_thread_comments(node, expected_head=head))]
     elif kind == "PullRequestReviewComment":
-        node = api.read_node(target, kind, _SUBJECT + " replyTo{id}")
+        node = api.read_node(target, kind, _SUBJECT + " replyTo{id}" + api.REVIEW_COMMENT_FIELDS)
         ref, head = _subject(node, expected)
-        threads = _conversations(ref, head, {_root_id(node)}, {target})
+        threads = _conversations(ref, head, [node])
         lines = [_header(ref, head), *threads]
     else:
         lines = _read_review(target, expected)
@@ -136,15 +136,18 @@ def _read_review(review_id: str, expected: PullRequestRef | None) -> list[str]:
     comments = collect_nodes(fetch, name="review comments")
     lines = [_header(ref, head), *_message(review, anchor=True)]
     if comments:
-        roots = {_root_id(c) for c in comments}
-        lines += _conversations(ref, head, roots, {str(c["id"]) for c in comments})
+        lines += _conversations(ref, head, comments)
     return lines
 
 
-def _conversations(ref: PullRequestRef, head: str, roots: set[str], required: set[str]) -> list[str]:
+def _conversations(ref: PullRequestRef, head: str, comments: list[Node]) -> list[str]:
     # A review comment exposes its root but no direct link to its review thread.
-    _, rows = fetch_thread_nodes(ref, "id root:comments(first:1){nodes{id}}", expected_head=head)
-    matches: dict[str, str] = {}
+    roots = {_root_id(comment) for comment in comments}
+    known = {str(comment["id"]): comment for comment in comments}
+    fields = THREAD_FIELDS + " root:comments(first:1){totalCount nodes{id}}"
+    _, rows = fetch_thread_nodes(ref, fields, expected_head=head)
+    matches: dict[str, Node] = {}
+    singletons: dict[str, Node] = {}
     for row in rows:
         root = api._as_dict(row.get("root"), context="thread root")
         for item in api._as_list(root.get("nodes")):
@@ -152,19 +155,39 @@ def _conversations(ref: PullRequestRef, head: str, roots: set[str], required: se
             if root_id in roots:
                 if root_id in matches:
                     raise RuntimeError("ambiguous review comment location")
-                matches[root_id] = str(row["id"])
+                matches[root_id] = row
+                # The review already supplied the full body of a one-message conversation.
+                if root.get("totalCount") == 1 and root_id in known:
+                    singletons[root_id] = known[root_id]
     if matches.keys() != roots:
         raise RuntimeError("could not locate every requested conversation on this pull request")
-    lines = []
+    ids = (str(row["id"]) for root, row in matches.items() if root not in singletons)
+    expanded = load_threads(ref, head, ids)
+    lines: list[str] = []
     found: set[str] = set()
-    for group in batched(matches.values(), 10, strict=False):
+    for root, thread in matches.items():
+        if root in singletons:
+            messages = [singletons[root]]
+        else:
+            thread, messages = expanded[str(thread["id"])]
+        if not messages or messages[0]["id"] != root:
+            raise RuntimeError("conversation root changed during the read")
+        found.update(str(c["id"]) for c in messages)
+        lines.extend(_thread_lines(thread, messages))
+    if not found.issuperset(known):
+        raise RuntimeError("a requested comment is missing from its conversation")
+    return lines
+
+
+def load_threads(ref: PullRequestRef, head: str, ids: Iterable[str]) -> dict[str, tuple[Node, list[Node]]]:
+    """Fetch only the conversations whose full messages we still need."""
+    result = {}
+    for group in batched(ids, 100, strict=False):
         for thread in _thread_batch(group):
             if _subject(thread, ref)[1] != head:
                 raise RuntimeError("PR changed while reading conversations, retry the read")
-            lines += _thread_lines(thread, head, found)
-    if not required.issubset(found):
-        raise RuntimeError("a requested comment is missing from its conversation")
-    return lines
+            result[str(thread["id"])] = thread, api.complete_thread_comments(thread, expected_head=head)
+    return result
 
 
 def _thread_batch(ids: tuple[str, ...]) -> list[Node]:
@@ -201,18 +224,15 @@ def _message(node: Node, *, anchor: bool = False) -> list[str]:
     return [label, str(node.get("body") or "")]
 
 
-def _thread_lines(thread: Node, head: str, found: set[str] | None = None) -> list[str]:
+def _thread_lines(thread: Node, comments: list[Node]) -> list[str]:
     if not isinstance(thread.get("isResolved"), bool):
         raise RuntimeError("missing review thread resolution")
     status = "resolved" if thread["isResolved"] else "unresolved"
-    comments = api.complete_thread_comments(thread, expected_head=head)
     lines = [f"## {thread['id']} {status} {Location.parse(thread)} ({len(comments)})"]
     if comments and (diff := comments[0].get("diffHunk")):
         lines.extend(["~~~diff", str(diff), "~~~"])
     last_review = None
     for comment in comments:
-        if found is not None:
-            found.add(str(comment["id"]))
         review = api._as_dict_optional(comment.get("pullRequestReview"))
         if review and review.get("id") != last_review:
             last_review = review.get("id")

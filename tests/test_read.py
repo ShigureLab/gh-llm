@@ -50,7 +50,24 @@ def test_review_batches_and_paginates_both_roots_and_review_comments(
     text = capsys.readouterr().out
     assert text.count("## PRRT_") == 105
     assert text.count("Check boundary 105") == text.count("Check boundary 001") == 1
-    assert len(replay.calls) == 2 + 2 + 11
+    # Two review pages and two anchor pages. Only the first conversation has replies.
+    assert len(replay.calls) == 2 + 2 + 1
+
+
+@pytest.mark.parametrize("target", ["PRR_006", "PRRC_5401"])
+def test_single_message_conversation_reuses_the_body_without_losing_context(
+    target: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replay = Replay("history")
+    item = replay.threads[5]["comments"][0]
+    item.update(isMinimized=True, minimizedReason="OUTDATED", lastEditedAt="2026-08-09T00:00:00Z")
+    monkeypatch.setattr(subprocess, "run", replay)
+    assert cli.run(["read", target]) == 0
+    out = capsys.readouterr().out
+    assert len(replay.calls) == 2
+    assert "PRRT_006 unresolved src/unit_006.py:R42" in out and "PRRC_5401 @bob" in out
+    assert "edited 2026-08-09T00:00:00Z" in out and "[minimized OUTDATED]" in out
+    assert out.count("Check boundary 006") == 1 and "return clamp" in out
 
 
 def test_review_with_only_text_needs_one_call(

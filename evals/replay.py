@@ -323,7 +323,7 @@ class Replay:
                 if message["id"] == node_id:
                     return {**message, "pullRequest": self.pr, "replyTo": root}
                 if message["pullRequestReview"]["id"] == node_id:
-                    matches.append({"id": message["id"], "replyTo": root})
+                    matches.append({**message, "replyTo": root})
         event = next((event for event in self.events if event["id"] == node_id), None)
         if event and event["__typename"] == "PullRequestReview":
             number = int(node_id.split("_")[-1])
