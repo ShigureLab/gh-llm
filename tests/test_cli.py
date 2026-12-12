@@ -156,6 +156,11 @@ class GhResponder:
 
         if "reviewThreads(first:100" in query:
             payload = _review_threads_payload(after=after)
+            connection = payload["data"]["repository"]["pullRequest"]["reviewThreads"]
+            connection["totalCount"] = len(connection["nodes"])
+            for thread in connection["nodes"]:
+                comments = thread["comments"]
+                comments.update(totalCount=len(comments["nodes"]), pageInfo={"hasNextPage": False})
             return FakeCompletedProcess(json.dumps(payload))
 
         if "statusCheckRollup" in query:
@@ -2278,12 +2283,15 @@ def test_pr_review_start_auto_shows_nearby_current_threads_and_hides_stale_outda
                                 "repository": {
                                     "pullRequest": {
                                         "reviewThreads": {
+                                            "totalCount": 2,
                                             "pageInfo": {"hasNextPage": False, "endCursor": None},
                                             "nodes": [
                                                 {
                                                     "id": "PRRT_current_context",
                                                     "isResolved": False,
                                                     "comments": {
+                                                        "totalCount": 1,
+                                                        "pageInfo": {"hasNextPage": False},
                                                         "nodes": [
                                                             {
                                                                 "id": "rc_context",
@@ -2302,13 +2310,15 @@ def test_pr_review_start_auto_shows_nearby_current_threads_and_hides_stale_outda
                                                                 "reactionGroups": [],
                                                                 "pullRequestReview": {"id": "PRR_mock"},
                                                             }
-                                                        ]
+                                                        ],
                                                     },
                                                 },
                                                 {
                                                     "id": "PRRT_outdated_context",
                                                     "isResolved": False,
                                                     "comments": {
+                                                        "totalCount": 1,
+                                                        "pageInfo": {"hasNextPage": False},
                                                         "nodes": [
                                                             {
                                                                 "id": "rc_outdated",
@@ -2327,7 +2337,7 @@ def test_pr_review_start_auto_shows_nearby_current_threads_and_hides_stale_outda
                                                                 "reactionGroups": [],
                                                                 "pullRequestReview": {"id": "PRR_mock"},
                                                             }
-                                                        ]
+                                                        ],
                                                     },
                                                 },
                                             ],
