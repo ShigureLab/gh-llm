@@ -219,7 +219,7 @@ def fetch_thread_index(
             hidden = "collapsed"
         text = "" if hidden else str(comment.get("body") or "")
         if not show_details:
-            text, _ = api._collapse_details_blocks(text)
+            text = api._collapse_details_blocks(text)
         text, truncated = inline_excerpt(text, THREAD_PREVIEW_CHARS)
         return Preview(
             str(comment["id"]),

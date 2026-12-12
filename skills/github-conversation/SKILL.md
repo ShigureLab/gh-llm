@@ -25,7 +25,9 @@ Use the smallest read that answers the question. Reuse fresh evidence. Commands 
 
 The overview shows excerpts and the latest eight events. Thread lists omit top-level review bodies. Check the timeline for feedback outside inline threads. If the question names a file and asks for open discussions, use `--show threads --expand-path FILE` to get every open ID and the replies on that exact path together. Use `read` for the original argument, intermediate replies and code suggestions. A reply link opens the entire thread. GitHub resolution, an outdated anchor and an author's claim of a fix are separate facts. Add `--json` to `--show threads` for structured rows or `--expand resolved` to include closed discussions.
 
-For refreshes, reuse `fetched_at`. Old posts can reappear with new edits or replies. Follow the printed page command with the same time bounds and page size. Expand relevant hidden material before drawing conclusions. On v0.1 use `pr thread-expand ID --pr N --repo OWNER/REPO` for a known thread. Run `gh-llm doctor` for unclear transport or installation failures.
+Pass several known IDs to `gh-llm read ID ID` in the order you need them. Use one URL per invocation. Follow the timeline's `read PRR_… --threads N-M` hint for hidden unresolved discussions. Omit the range to include resolved ones.
+
+For refreshes, reuse `fetched_at`. Old posts can reappear with new edits or replies. Follow the printed page command with the same time bounds and page size. Expand relevant hidden material before drawing conclusions. Run `gh-llm doctor` for unclear transport or installation failures.
 
 For a CI refresh use `gh-llm pr checks --pr N --repo OWNER/REPO`. Add `--all` for passed or historical checks. Verify the head and separate required jobs from optional ones before reporting readiness.
 

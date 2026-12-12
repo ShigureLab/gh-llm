@@ -2,13 +2,14 @@ import math
 from typing import TYPE_CHECKING
 
 from gh_llm.commands.options import current_timestamp_utc
-from gh_llm.models import PageInfo, TimelineContext, TimelinePage, TimelineWindow
+from gh_llm.models import PageInfo, TimelineContext, TimelineExpansion, TimelinePage, TimelineWindow
 
 if TYPE_CHECKING:
     from gh_llm.github_api import GitHubClient
     from gh_llm.models import PullRequestMeta, TimelineEvent
 
 DEFAULT_PAGE_SIZE = 8
+_NO_EXPANSION = TimelineExpansion()
 
 
 def build_context_from_meta(
@@ -97,12 +98,7 @@ class TimelinePager:
         page_size: int,
         *,
         timeline_window: TimelineWindow | None = None,
-        show_resolved_details: bool = False,
-        show_outdated_details: bool = False,
-        show_minimized_details: bool = False,
-        show_details_blocks: bool = False,
-        review_threads_window: int | None = 10,
-        diff_hunk_lines: int | None = None,
+        expansion: TimelineExpansion = _NO_EXPANSION,
         auto_collapse_authors: tuple[str, ...] = (),
         include_last_page: bool = True,
     ) -> tuple[TimelineContext, TimelinePage, TimelinePage | None]:
@@ -116,12 +112,7 @@ class TimelinePager:
                 page_size,
                 timeline_window=window,
                 fetched_at=fetched_at,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
                 auto_collapse_authors=auto_collapse_authors,
             )
 
@@ -130,12 +121,7 @@ class TimelinePager:
             page_size=page_size,
             after=None,
             timeline_window=None,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             kind=meta.kind,
         )
         total_count = first_page.total_count if first_page.page_info.has_next_page else len(first_page.items)
@@ -169,12 +155,7 @@ class TimelinePager:
             page_size=last_page_size,
             before=None,
             timeline_window=None,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             kind=meta.kind,
         )
         if first_page.total_count != last_page.total_count:
@@ -196,24 +177,14 @@ class TimelinePager:
         page: int,
         *,
         timeline_window: TimelineWindow | None = None,
-        show_resolved_details: bool = False,
-        show_outdated_details: bool = False,
-        show_minimized_details: bool = False,
-        show_details_blocks: bool = False,
-        review_threads_window: int | None = 10,
-        diff_hunk_lines: int | None = None,
+        expansion: TimelineExpansion = _NO_EXPANSION,
         auto_collapse_authors: tuple[str, ...] = (),
     ) -> tuple[TimelineContext, TimelinePage]:
         context, first_page, _ = self.build_initial(
             meta,
             page_size=page_size,
             timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             auto_collapse_authors=auto_collapse_authors,
             include_last_page=False,
         )
@@ -223,18 +194,34 @@ class TimelinePager:
             return context, context.filtered_pages[page]
         if page == 1:
             return context, first_page
-        result = self.fetch_page(
+        return context, self.fetch_page(meta, context, page, expansion=expansion)
+
+    def read_event(
+        self, meta: PullRequestMeta, *, index: int, page_size: int, timeline_window: TimelineWindow
+    ) -> TimelineEvent:
+        """Read a fully expanded event by its original timeline index."""
+        full = TimelineExpansion(resolved=True, minimized=True, details=True)
+        context, page, _ = self.build_initial(
             meta,
-            context,
-            page,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            page_size,
+            timeline_window=timeline_window,
+            expansion=full,
+            include_last_page=False,
         )
-        return context, result
+        if context.timeline_filtered:
+            # The selected events keep their original, potentially sparse, indexes.
+            for candidate in context.filtered_pages.values():
+                if index in candidate.absolute_indexes:
+                    return candidate.items[candidate.absolute_indexes.index(index)]
+            raise RuntimeError(f"event {index} is outside the selected time window")
+        if not 1 <= index <= context.total_count:
+            raise RuntimeError(f"invalid event index {index}, expected in 1..{context.total_count}")
+        if index > page_size:
+            page = self.fetch_page(meta, context, (index - 1) // page_size + 1, expansion=full)
+        try:
+            return page.items[page.absolute_indexes.index(index)]
+        except ValueError:
+            raise RuntimeError("event index is outside loaded page range") from None
 
     def fetch_page(
         self,
@@ -242,12 +229,7 @@ class TimelinePager:
         context: TimelineContext,
         page: int,
         *,
-        show_resolved_details: bool = False,
-        show_outdated_details: bool = False,
-        show_minimized_details: bool = False,
-        show_details_blocks: bool = False,
-        review_threads_window: int | None = 10,
-        diff_hunk_lines: int | None = None,
+        expansion: TimelineExpansion = _NO_EXPANSION,
     ) -> TimelinePage:
         _validate_page(page, context.total_pages)
         if context.timeline_filtered:
@@ -257,28 +239,8 @@ class TimelinePager:
         from_start = page - 1
         from_end = context.total_pages - page
         if from_start <= from_end:
-            return self._walk_forward(
-                meta,
-                context,
-                page,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
-            )
-        return self._walk_backward(
-            meta,
-            context,
-            page,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
-        )
+            return self._walk_forward(meta, context, page, expansion=expansion)
+        return self._walk_backward(meta, context, page, expansion=expansion)
 
     def _build_filtered_initial(
         self,
@@ -287,36 +249,21 @@ class TimelinePager:
         *,
         timeline_window: TimelineWindow,
         fetched_at: str,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
+        expansion: TimelineExpansion,
         auto_collapse_authors: tuple[str, ...],
     ) -> tuple[TimelineContext, TimelinePage, TimelinePage | None]:
         if timeline_window.after is not None:
             collected, total_count = self._collect_filtered_from_end(
                 meta,
                 timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
             )
         else:
             collected, total_count = self._collect_filtered_from_start(
                 meta,
                 page_size=page_size,
                 timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
             )
 
         filtered_pages = _build_local_filtered_pages(collected=collected, page_size=page_size)
@@ -344,12 +291,7 @@ class TimelinePager:
         meta: PullRequestMeta,
         *,
         timeline_window: TimelineWindow,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
+        expansion: TimelineExpansion,
     ) -> tuple[list[tuple[int, TimelineEvent]], int]:
         # Old bodies may have been edited in the window. Traverse all cursors,
         # independently of the visible page size, without a redundant seed read.
@@ -364,12 +306,7 @@ class TimelinePager:
                 page_size=100,
                 before=before,
                 timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
                 kind=meta.kind,
             )
             if total_count is None:
@@ -398,12 +335,7 @@ class TimelinePager:
         *,
         page_size: int,
         timeline_window: TimelineWindow,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
+        expansion: TimelineExpansion,
     ) -> tuple[list[tuple[int, TimelineEvent]], int]:
         page_number = 1
         after_cursor: str | None = None
@@ -418,12 +350,7 @@ class TimelinePager:
                 page_size=page_size,
                 after=after_cursor,
                 timeline_window=timeline_window,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
                 kind=meta.kind,
             )
             if total_count is None:
@@ -466,12 +393,7 @@ class TimelinePager:
         context: TimelineContext,
         target_page: int,
         *,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
+        expansion: TimelineExpansion,
     ) -> TimelinePage:
         start_page = max(page for page in context.forward_after_by_page if page <= target_page)
         cursor = context.forward_after_by_page[start_page]
@@ -483,12 +405,7 @@ class TimelinePager:
                 page_size=context.page_size,
                 after=cursor,
                 timeline_window=None,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
                 kind=meta.kind,
             )
             result = _with_absolute_indexes(
@@ -512,12 +429,7 @@ class TimelinePager:
         context: TimelineContext,
         target_page: int,
         *,
-        show_resolved_details: bool,
-        show_outdated_details: bool,
-        show_minimized_details: bool,
-        show_details_blocks: bool,
-        review_threads_window: int | None,
-        diff_hunk_lines: int | None,
+        expansion: TimelineExpansion,
     ) -> TimelinePage:
         start_page = min(page for page in context.backward_before_by_page if page >= target_page)
         cursor = context.backward_before_by_page[start_page]
@@ -535,12 +447,7 @@ class TimelinePager:
                 page_size=current_page_size,
                 before=cursor,
                 timeline_window=None,
-                show_resolved_details=show_resolved_details,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                review_threads_window=review_threads_window,
-                diff_hunk_lines=diff_hunk_lines,
+                expansion=expansion,
                 kind=meta.kind,
             )
             result = _with_absolute_indexes(

@@ -5,11 +5,7 @@ import sys
 from gh_llm import __version__
 from gh_llm.commands.doctor import register_doctor_parser
 from gh_llm.commands.issue import register_issue_parser
-from gh_llm.commands.pr import (
-    parse_event_indexes as _parse_event_indexes,
-    parse_review_ids as _parse_review_ids,
-    register_pr_parser,
-)
+from gh_llm.commands.pr import register_pr_parser
 from gh_llm.commands.read import register_read_parser
 from gh_llm.commands.repo import register_repo_parser
 from gh_llm.diagnostics import GhCommandError, format_command_error
@@ -64,11 +60,3 @@ def _build_parser() -> argparse.ArgumentParser:
     register_doctor_parser(subparsers)
 
     return parser
-
-
-def parse_event_indexes(raw_indexes: list[str]) -> list[int]:
-    return _parse_event_indexes(raw_indexes)
-
-
-def parse_review_ids(raw_review_ids: list[str]) -> list[str]:
-    return _parse_review_ids(raw_review_ids)

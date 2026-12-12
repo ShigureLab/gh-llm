@@ -320,72 +320,11 @@ class GhResponder:
                 )
             )
 
-        if "node(id:$id)" in query and "PullRequestReviewComment" in query:
+        if "node(id:$id)" in query and "IssueComment" in query:
             comment_id = _extract_field(cmd, "id")
-            if comment_id == "PRRC_self_1":
-                return FakeCompletedProcess(
-                    json.dumps(
-                        {
-                            "data": {
-                                "node": {
-                                    "__typename": "PullRequestReviewComment",
-                                    "id": "PRRC_self_1",
-                                    "createdAt": "2026-02-14T14:50:03Z",
-                                    "body": "self reply",
-                                    "outdated": True,
-                                    "isMinimized": False,
-                                    "minimizedReason": None,
-                                    "path": "python/test_file.py",
-                                    "line": 23,
-                                    "originalLine": 23,
-                                    "diffHunk": "@@ -23,1 +23,1 @@\n-old\n+new",
-                                    "author": {"login": "ShigureNyako"},
-                                    "reactionGroups": [],
-                                    "pullRequestReview": {"id": "PRR_mock"},
-                                }
-                            }
-                        }
-                    )
-                )
-            if comment_id == "c1":
-                return FakeCompletedProcess(
-                    json.dumps(
-                        {
-                            "data": {
-                                "node": {
-                                    "__typename": "IssueComment",
-                                    "id": "c1",
-                                    "createdAt": "2026-02-14T14:31:36Z",
-                                    "body": ("LONG_TEXT " * 220) + "END_MARKER",
-                                    "isMinimized": False,
-                                    "minimizedReason": None,
-                                    "author": {"login": "bot"},
-                                    "reactionGroups": [{"content": "THUMBS_UP", "users": {"totalCount": 2}}],
-                                }
-                            }
-                        }
-                    )
-                )
-            if comment_id == "ic1":
-                return FakeCompletedProcess(
-                    json.dumps(
-                        {
-                            "data": {
-                                "node": {
-                                    "__typename": "IssueComment",
-                                    "id": "ic1",
-                                    "createdAt": "2026-02-13T10:00:00Z",
-                                    "body": "ISSUE LONG BODY",
-                                    "isMinimized": True,
-                                    "minimizedReason": "OUTDATED",
-                                    "author": {"login": "bot"},
-                                    "reactionGroups": [{"content": "THUMBS_UP", "users": {"totalCount": 1}}],
-                                }
-                            }
-                        }
-                    )
-                )
-            return FakeCompletedProcess(json.dumps({"data": {"node": None}}))
+            events = _base_events() + _issue_events()
+            node = next((event for event in events if event.get("id") == comment_id), None)
+            return FakeCompletedProcess(json.dumps({"data": {"node": node}}))
 
         if "ref(qualifiedName:$qualifiedName)" in query:
             qualified = _extract_field(cmd, "qualifiedName")
@@ -563,14 +502,6 @@ def test_doctor_warns_when_auth_status_fails_but_api_probes_pass(
     assert "failed_checks:" not in out
 
 
-def test_parse_event_indexes_batch() -> None:
-    assert cli.parse_event_indexes(["5,11", "8-6"]) == [5, 6, 7, 8, 11]
-
-
-def test_parse_review_ids_batch() -> None:
-    assert cli.parse_review_ids(["PRR_a,PRR_b", "PRR_b", "PRR_c"]) == ["PRR_a", "PRR_b", "PRR_c"]
-
-
 def test_view_and_expand_use_real_cursor_pagination(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -653,11 +584,23 @@ def test_view_and_expand_use_real_cursor_pagination(
     assert "Resolve via gh: `gh api graphql" not in out
 
     code = cli.run(
-        ["pr", "review-expand", "PRR_mock", "--pr", "77928", "--repo", "PaddlePaddle/Paddle", "--page-size", "2"]
+        [
+            "pr",
+            "timeline-expand",
+            "3",
+            "--pr",
+            "77928",
+            "--repo",
+            "PaddlePaddle/Paddle",
+            "--page-size",
+            "2",
+            "--expand",
+            "all",
+            "--actions",
+        ]
     )
     assert code == 0
     out = capsys.readouterr().out
-    assert "## Timeline Event" in out
     assert "lgtm" in out
     assert "Review comments (3/3 shown):" in out
     assert "PRRT_mock_1" in out
@@ -678,28 +621,6 @@ def test_view_and_expand_use_real_cursor_pagination(
     assert "⌨ comment_body: '<comment_body>'" in out
     assert "⌨ reply_body: '<reply>'" in out
     assert "Unresolve via gh-llm:" in out
-
-    code = cli.run(
-        [
-            "pr",
-            "review-expand",
-            "PRR_mock",
-            "--threads",
-            "1-1",
-            "--pr",
-            "77928",
-            "--repo",
-            "PaddlePaddle/Paddle",
-            "--page-size",
-            "2",
-        ]
-    )
-    assert code == 0
-    out = capsys.readouterr().out
-    assert "## Review PRR_mock" in out
-    assert "Review comments (2/2 shown):" in out
-    assert "Thread[1] PRRT_mock_1" in out
-    assert "PRRT_mock_2" not in out
 
     code = cli.run(["pr", "checks", "--pr", "77928", "--repo", "PaddlePaddle/Paddle", "--all"])
     assert code == 0
@@ -782,11 +703,9 @@ def test_view_and_expand_use_real_cursor_pagination(
     assert any(call[:3] == ["gh", "pr", "view"] for call in expand_calls)
     assert any(call[:3] == ["gh", "api", "graphql"] for call in expand_calls)
 
-    code = cli.run(["pr", "comment-expand", "c1", "--pr", "77928", "--repo", "PaddlePaddle/Paddle"])
-    assert code == 0
+    assert cli.run(["read", "IC_c1"]) == 0
     out = capsys.readouterr().out
-    assert "## Comment c1" in out
-    assert "- Type: IssueComment" in out
+    assert "IC_c1 @bot" in out and "👍 x2" in out
     assert "END_MARKER" in out
 
 
@@ -890,9 +809,9 @@ def test_pr_view_auto_collapse_author_collapses_selected_comments_only(
     assert 'auto_collapse_authors: ["BOT"]' in out
     assert "[2026-02-14 14:31 UTC] comment by @bot" in out
     assert "(auto-collapsed comment from @bot)" in out
-    assert "node_id: c1" in out
+    assert "node_id: IC_c1" in out
     assert "body: 1 lines," in out
-    assert "gh-llm pr comment-expand c1 --pr 77928 --repo PaddlePaddle/Paddle" in out
+    assert "gh-llm read IC_c1" in out
     assert "gh-llm pr timeline-expand 2 --pr 77928 --repo PaddlePaddle/Paddle --auto-collapse-author BOT" in out
     assert "self comment" in out
     assert "END_MARKER" not in out
@@ -936,7 +855,7 @@ def test_pr_view_auto_collapse_author_collapses_selected_reviews(
     assert "5. [2026-02-14 14:51 UTC] review/approved by @PaddlePaddle-bot" in out
     assert "(auto-collapsed review from @PaddlePaddle-bot)" in out
     assert "review_id: PRR_mock" in out
-    assert "gh-llm pr review-expand PRR_mock --pr 77928 --repo PaddlePaddle/Paddle" in out
+    assert "gh-llm read PRR_mock" in out
     assert "review body from noisy bot" not in out
     assert "self comment" in out
 
@@ -1032,7 +951,7 @@ def test_pr_view_after_edited_thread_keeps_context_and_counts_comments_once(
     root["body"] = "original root context"
     reply["body"] = "original reply context"
     minimized = dict(
-        root, id="rc_minimized", body="hidden minimized context", isMinimized=True, minimizedReason="OUTDATED"
+        root, id="PRRC_minimized", body="hidden minimized context", isMinimized=True, minimizedReason="OUTDATED"
     )
     thread["comments"]["nodes"].append(minimized)
     target = {"root": root, "reply": reply, "minimized": minimized, "new_reply": reply}[edited_comment]
@@ -1067,7 +986,7 @@ def test_pr_view_after_edited_thread_keeps_context_and_counts_comments_once(
         assert "original root context" not in out
         assert "original reply context" not in out
         assert "lgtm" not in out
-        assert "pr review-expand PRR_mock" in out
+        assert "read PRR_mock" in out
         assert "Edited: 2026-02-14T15:05:00Z" not in out
         return
     assert out.count("Thread[1] PRRT_mock_1 (1 update in selected window; thread kept for context)") == 1
@@ -1077,8 +996,8 @@ def test_pr_view_after_edited_thread_keeps_context_and_counts_comments_once(
     assert "Unresolve via" in out
     assert "PRRT_mock_2" not in out
     assert "Edited: 2026-02-14T15:05:00Z [within selected window]" in out
-    assert "comment_id: rc_minimized" in out
-    assert "pr comment-expand rc_minimized" in out
+    assert "comment_id: PRRC_minimized" in out
+    assert "read PRRT_mock_1" in out
 
 
 def test_pr_view_after_filters_incremental_events_and_avoids_forward_bootstrap(
@@ -1880,7 +1799,7 @@ def test_issue_view_and_expand_use_real_cursor_pagination(
     assert "### Page 3/3" in out
     assert "Hidden timeline page" not in out
     assert "(comment hidden: outdated)" in out
-    assert "run `gh-llm issue comment-expand ic1 --issue 77924 --repo PaddlePaddle/Paddle` for full comment" in out
+    assert "run `gh-llm read IC_ic1` for full comment" in out
     assert "## Actions" in out
     assert "⌨ comment_body: '<comment_body>'" in out
     assert "gh issue comment 77924 --repo PaddlePaddle/Paddle --body '<comment_body>'" in out
@@ -1912,11 +1831,10 @@ def test_issue_view_and_expand_use_real_cursor_pagination(
     out = capsys.readouterr().out
     assert "### Page 2/3" in out
 
-    code = cli.run(["issue", "comment-expand", "ic1", "--issue", "77924", "--repo", "PaddlePaddle/Paddle"])
-    assert code == 0
+    assert cli.run(["read", "IC_ic1"]) == 0
     out = capsys.readouterr().out
-    assert "## Comment ic1" in out
-    assert "- Type: IssueComment" in out
+    assert "IC_ic1 @bot" in out and "ISSUE_END_MARKER" in out
+    assert "[minimized OUTDATED]" in out
 
 
 def test_issue_view_auto_collapse_author_collapses_selected_comments(
@@ -1944,8 +1862,8 @@ def test_issue_view_auto_collapse_author_collapses_selected_comments(
     out = capsys.readouterr().out
     assert 'auto_collapse_authors: ["bot"]' in out
     assert "(auto-collapsed comment from @bot)" in out
-    assert "node_id: ic1" in out
-    assert "gh-llm issue comment-expand ic1 --issue 77924 --repo PaddlePaddle/Paddle" in out
+    assert "node_id: IC_ic1" in out
+    assert "gh-llm read IC_ic1" in out
     assert "self issue comment" in out
     assert "ISSUE_END_MARKER" not in out
 
@@ -4417,7 +4335,7 @@ def _base_events() -> list[dict[str, Any]]:
     return [
         {
             "__typename": "IssueComment",
-            "id": "c1",
+            "id": "IC_c1",
             "url": "https://example.com/c1",
             "createdAt": "2026-02-14T14:31:36Z",
             "body": long_comment,
@@ -4607,28 +4525,6 @@ def test_pr_timeline_expand_with_expand_option(
     assert "Review comments (3/3 shown):" in out
     assert "resolved review comments are collapsed" not in out
     assert "hidden review comments are collapsed" not in out
-
-
-def test_pr_thread_expand_by_thread_id(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr(github_api.subprocess, "run", GhResponder().run)
-
-    code = cli.run(
-        [
-            "pr",
-            "thread-expand",
-            "PRRT_mock_1",
-            "--pr",
-            "77928",
-            "--repo",
-            "PaddlePaddle/Paddle",
-        ]
-    )
-    assert code == 0
-    out = capsys.readouterr().out
-    assert "## Review Thread PRRT_mock_1" in out
-    assert "review_id: PRR_mock" in out
-    assert "Thread[1] PRRT_mock_1" in out
-    assert "self reply" in out
 
 
 def test_issue_timeline_expand_with_expand_minimized(
@@ -4979,7 +4875,7 @@ def _issue_events() -> list[dict[str, Any]]:
     return [
         {
             "__typename": "IssueComment",
-            "id": "ic1",
+            "id": "IC_ic1",
             "url": "https://example.com/ic1",
             "createdAt": "2026-02-13T10:00:00Z",
             "body": long_comment,
