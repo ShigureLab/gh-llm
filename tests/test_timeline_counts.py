@@ -28,6 +28,27 @@ def test_selected_count_is_fixed_across_bounded_pages(monkeypatch: pytest.Monkey
     ]
 
 
+@pytest.mark.parametrize("kind", ["pr", "issue"])
+def test_details_reuse_first_page_and_preserve_filtered_indexes(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    replay = Replay("overlap")
+    monkeypatch.setattr(github_api.subprocess, "run", replay)
+    client = github_api.GitHubClient()
+    resolver = client.resolve_pull_request if kind == "pr" else client.resolve_issue
+    meta = resolver("20" if kind == "pr" else "7", "demo/reader")
+    pager = TimelinePager(client)
+    window = parse_timeline_window(after=None, before=None)
+    replay.calls.clear()
+    assert pager.read_event(meta, index=1, page_size=3, timeline_window=window).source_id == "IC_001"
+    assert len(replay.calls) == 1
+    assert pager.read_event(meta, index=8, page_size=3, timeline_window=window).source_id == "IC_008"
+    with pytest.raises(RuntimeError, match="invalid event index"):
+        pager.read_event(meta, index=9, page_size=3, timeline_window=window)
+    window = parse_timeline_window(after="2026-08-01T00:00:04Z", before=None)
+    assert pager.read_event(meta, index=8, page_size=2, timeline_window=window).source_id == "IC_008"
+    with pytest.raises(RuntimeError, match="outside the selected time window"):
+        pager.read_event(meta, index=1, page_size=2, timeline_window=window)
+
+
 def test_incremental_batches_do_not_depend_on_display_page_size(monkeypatch: pytest.MonkeyPatch) -> None:
     replay = Replay("long-issue")
     replay.events = [comment(i, f"entry {i}") for i in range(1, 206)]

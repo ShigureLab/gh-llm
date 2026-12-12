@@ -130,6 +130,17 @@ class PullRequestMeta:
 
 
 @dataclass(frozen=True)
+class TimelineExpansion:
+    resolved: bool = False
+    minimized: bool = False
+    details: bool = False
+    diff_hunk_lines: int | None = None
+
+
+DEFAULT_TIMELINE_EXPANSION = TimelineExpansion(diff_hunk_lines=12)
+
+
+@dataclass(frozen=True)
 class TimelineWindow:
     after: datetime | None = None
     before: datetime | None = None
@@ -168,11 +179,8 @@ class TimelineEvent:
     related_timestamps: tuple[datetime, ...] = ()
     is_truncated: bool = False
     resolved_hidden_count: int = 0
-    minimized_hidden_count: int = 0
-    minimized_hidden_reasons: str | None = None
     editable_comment_id: str | None = None
     reactions_summary: str | None = None
-    details_collapsed_count: int = 0
     auto_collapse_kind: str | None = None
     last_edited_at: datetime | None = None
     thread_comment_edit_timestamps: tuple[datetime, ...] = ()

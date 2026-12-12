@@ -17,6 +17,7 @@ from gh_llm.connections import collect_nodes
 from gh_llm.diagnostics import GhCommandError, looks_like_transport_error
 from gh_llm.invocation import display_command, display_command_with
 from gh_llm.models import (
+    DEFAULT_TIMELINE_EXPANSION,
     AsyncMergeResult,
     CheckItem,
     CheckResults,
@@ -34,6 +35,7 @@ from gh_llm.models import (
     ReviewThreadSummary,
     StackEntry,
     TimelineEvent,
+    TimelineExpansion,
     TimelinePage,
 )
 
@@ -42,7 +44,7 @@ if TYPE_CHECKING:
 
 MAX_INLINE_TEXT = 8000
 MAX_INLINE_LINES = 200
-DEFAULT_REVIEW_DIFF_HUNK_LINES = 12
+REVIEW_THREADS_PER_SIDE = 5
 GRAPHQL_MAX_ATTEMPTS = 6
 GRAPHQL_MUTATION_MAX_ATTEMPTS = 4
 GRAPHQL_BACKOFF_BASE_SECONDS = 0.25
@@ -636,40 +638,6 @@ mutation(
       comments(first:1){
         nodes{id}
       }
-    }
-  }
-}
-""".strip()
-
-COMMENT_NODE_QUERY = """
-query($id:ID!){
-  node(id:$id){
-    __typename
-    ... on IssueComment{
-      id
-      createdAt
-      lastEditedAt
-      body
-      isMinimized
-      minimizedReason
-      author{login ... on User{name}}
-      reactionGroups{content users{totalCount}}
-    }
-    ... on PullRequestReviewComment{
-      id
-      createdAt
-      lastEditedAt
-      body
-      outdated
-      isMinimized
-      minimizedReason
-      path
-      line
-      originalLine
-      diffHunk
-      author{login ... on User{name}}
-      reactionGroups{content users{totalCount}}
-      pullRequestReview{id}
     }
   }
 }
@@ -1320,12 +1288,7 @@ query($owner:String!,$name:String!,$after:String){
         after: str | None,
         *,
         timeline_window: TimelineWindow | None = None,
-        show_resolved_details: bool = False,
-        show_outdated_details: bool = False,
-        show_minimized_details: bool = False,
-        show_details_blocks: bool = False,
-        review_threads_window: int | None = 10,
-        diff_hunk_lines: int | None = DEFAULT_REVIEW_DIFF_HUNK_LINES,
+        expansion: TimelineExpansion = DEFAULT_TIMELINE_EXPANSION,
         kind: str = "pr",
     ) -> TimelinePage:
         variables: dict[str, str | int] = {
@@ -1348,12 +1311,7 @@ query($owner:String!,$name:String!,$after:String){
             ref=ref,
             threads_by_review=threads_by_review,
             timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             viewer_login=self._viewer_login,
             subject_kind=kind,
         )
@@ -1365,12 +1323,7 @@ query($owner:String!,$name:String!,$after:String){
         before: str | None,
         *,
         timeline_window: TimelineWindow | None = None,
-        show_resolved_details: bool = False,
-        show_outdated_details: bool = False,
-        show_minimized_details: bool = False,
-        show_details_blocks: bool = False,
-        review_threads_window: int | None = 10,
-        diff_hunk_lines: int | None = DEFAULT_REVIEW_DIFF_HUNK_LINES,
+        expansion: TimelineExpansion = DEFAULT_TIMELINE_EXPANSION,
         kind: str = "pr",
         include_threads: bool = True,
     ) -> TimelinePage:
@@ -1396,12 +1349,7 @@ query($owner:String!,$name:String!,$after:String){
             ref=ref,
             threads_by_review=threads_by_review,
             timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             viewer_login=self._viewer_login,
             subject_kind=kind,
         )
@@ -1505,100 +1453,6 @@ query($owner:String!,$name:String!,$after:String){
             )
         return tuple(summaries)
 
-    def expand_review_thread(
-        self,
-        *,
-        ref: PullRequestRef,
-        thread_id: str,
-        show_details_blocks: bool = False,
-        diff_hunk_lines: int | None = DEFAULT_REVIEW_DIFF_HUNK_LINES,
-    ) -> tuple[str, list[str]]:
-        if self._viewer_login is None:
-            self._viewer_login = self._get_viewer_login()
-        threads_by_review = self._get_review_threads_by_review(ref)
-        for review_id, threads in threads_by_review.items():
-            for raw_thread in threads:
-                thread = _as_dict(raw_thread, context="review thread")
-                current_id = _as_optional_str(thread.get("id")) or ""
-                if current_id != thread_id:
-                    continue
-                lines, _, _, _ = _render_review_thread_block(
-                    thread_id=current_id,
-                    is_resolved=bool(thread.get("isResolved")),
-                    thread_index=1,
-                    comments=_as_list(thread.get("comments")),
-                    ref=ref,
-                    viewer_login=self._viewer_login or "",
-                    show_outdated_details=True,
-                    show_minimized_details=True,
-                    show_details_blocks=show_details_blocks,
-                    diff_hunk_lines=diff_hunk_lines,
-                )
-                return review_id, lines
-        raise RuntimeError(f"thread {thread_id} not found on this pull request")
-
-    def expand_review(
-        self,
-        *,
-        ref: PullRequestRef,
-        review_id: str,
-        thread_start: int | None = None,
-        thread_end: int | None = None,
-        show_resolved_details: bool = True,
-        show_details_blocks: bool = False,
-        diff_hunk_lines: int | None = DEFAULT_REVIEW_DIFF_HUNK_LINES,
-    ) -> list[str]:
-        if self._viewer_login is None:
-            self._viewer_login = self._get_viewer_login()
-        threads_by_review = self._get_review_threads_by_review(ref)
-        threads = list(threads_by_review.get(review_id, []))
-        if not threads:
-            raise RuntimeError(f"review {review_id} not found on this pull request")
-
-        filtered: list[tuple[int, dict[str, object]]] = []
-        logical_index = 0
-        for raw_thread in threads:
-            thread = _as_dict(raw_thread, context="review thread")
-            is_resolved = bool(thread.get("isResolved"))
-            if is_resolved and not show_resolved_details:
-                continue
-            logical_index += 1
-            filtered.append((logical_index, thread))
-
-        if thread_start is not None or thread_end is not None:
-            start = thread_start or 1
-            end = thread_end or len(filtered)
-            selected = [item for item in filtered if start <= item[0] <= end]
-        else:
-            selected = filtered
-
-        if not selected:
-            raise RuntimeError("no review conversations matched requested thread range")
-
-        lines: list[str] = []
-        visible_comment_count = 0
-        total_comment_count = 0
-        for logical_idx, thread in selected:
-            comments = _as_list(thread.get("comments"))
-            total_comment_count += len(comments)
-            thread_id = _as_optional_str(thread.get("id")) or "(unknown thread id)"
-            thread_lines, visible, _, _ = _render_review_thread_block(
-                thread_id=thread_id,
-                is_resolved=bool(thread.get("isResolved")),
-                thread_index=logical_idx,
-                comments=comments,
-                ref=ref,
-                viewer_login=self._viewer_login or "",
-                show_outdated_details=True,
-                show_minimized_details=True,
-                show_details_blocks=show_details_blocks,
-                diff_hunk_lines=diff_hunk_lines,
-            )
-            lines.extend(thread_lines)
-            visible_comment_count += visible
-
-        return [f"Review comments ({visible_comment_count}/{total_comment_count} shown):", *lines]
-
     def reply_review_thread(self, thread_id: str, body: str) -> str:
         query = """
 mutation($threadId:ID!,$body:String!){
@@ -1658,17 +1512,6 @@ mutation($threadId:ID!){
         if updated_id:
             return updated_id
         raise RuntimeError("failed to edit comment")
-
-    def fetch_comment_node(self, comment_id: str) -> dict[str, object]:
-        payload = _run_graphql_payload(COMMENT_NODE_QUERY, {"id": comment_id})
-        data_obj = _as_dict(payload.get("data"), context="graphql data")
-        node_obj = _as_dict_optional(data_obj.get("node"))
-        if node_obj is None:
-            raise RuntimeError(f"comment {comment_id} not found")
-        typename = _as_optional_str(node_obj.get("__typename")) or ""
-        if typename not in {"IssueComment", "PullRequestReviewComment"}:
-            raise RuntimeError(f"unsupported comment type for {comment_id}: {typename or 'unknown'}")
-        return node_obj
 
     def _try_update_issue_comment(self, *, comment_id: str, body: str) -> str | None:
         query = """
@@ -2671,12 +2514,7 @@ def _parse_timeline_page(
     ref: PullRequestRef,
     threads_by_review: dict[str, list[dict[str, object]]],
     timeline_window: TimelineWindow | None,
-    show_resolved_details: bool,
-    show_outdated_details: bool,
-    show_minimized_details: bool,
-    show_details_blocks: bool,
-    review_threads_window: int | None,
-    diff_hunk_lines: int | None,
+    expansion: TimelineExpansion,
     viewer_login: str | None,
     subject_kind: str = "pr",
 ) -> TimelinePage:
@@ -2700,12 +2538,7 @@ def _parse_timeline_page(
             ref=ref,
             threads_for_review=threads_by_review,
             timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             viewer_login=viewer_login,
             subject_kind=subject_kind,
         )
@@ -2723,12 +2556,7 @@ def _parse_node(
     ref: PullRequestRef,
     threads_for_review: dict[str, list[dict[str, object]]],
     timeline_window: TimelineWindow | None,
-    show_resolved_details: bool,
-    show_outdated_details: bool,
-    show_minimized_details: bool,
-    show_details_blocks: bool,
-    review_threads_window: int | None,
-    diff_hunk_lines: int | None,
+    expansion: TimelineExpansion,
     viewer_login: str | None,
     subject_kind: str,
 ) -> TimelineEvent | None:
@@ -2739,13 +2567,10 @@ def _parse_node(
         body = _as_optional_str(node.get("body"))
         author = node.get("author")
         actor_login = _get_login(author)
-        details_collapsed_count = 0
-        display_body = body
-        if not show_details_blocks:
-            display_body, details_collapsed_count = _collapse_details_blocks(body)
+        display_body = body if expansion.details else _collapse_details_blocks(body)
         is_minimized = bool(node.get("isMinimized"))
         minimized_reason = _format_minimized_reason(node.get("minimizedReason"))
-        if is_minimized and not show_minimized_details:
+        if is_minimized and not expansion.minimized:
             summary = f"(comment hidden: {minimized_reason})"
             is_truncated = True
         else:
@@ -2761,7 +2586,6 @@ def _parse_node(
             is_truncated=is_truncated,
             editable_comment_id=(_as_optional_str(node.get("id")) if actor_login == viewer_login else None),
             reactions_summary=_format_reactions(node.get("reactionGroups")),
-            details_collapsed_count=details_collapsed_count,
             auto_collapse_kind="comment",
             last_edited_at=last_edited_at,
         )
@@ -2773,7 +2597,7 @@ def _parse_node(
         actor_login = _get_login(author)
         is_minimized = bool(node.get("isMinimized"))
         minimized_reason = _format_minimized_reason(node.get("minimizedReason"))
-        if is_minimized and not show_minimized_details:
+        if is_minimized and not expansion.minimized:
             return TimelineEvent(
                 timestamp=_parse_datetime(_as_optional_str(node.get("submittedAt"))),
                 kind=f"review/{state.lower()}",
@@ -2784,33 +2608,20 @@ def _parse_node(
                 full_text=_as_optional_str(node.get("body")),
                 related_timestamps=_collect_review_comment_timestamps(threads_for_review.get(review_id, [])),
                 is_truncated=True,
-                minimized_hidden_count=1,
-                minimized_hidden_reasons=minimized_reason,
                 auto_collapse_kind="review",
                 last_edited_at=last_edited_at,
                 thread_comment_edit_timestamps=_collect_review_comment_edit_timestamps(
                     threads_for_review.get(review_id, [])
                 ),
             )
-        parts, resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count = _build_review_parts(
+        parts, resolved_hidden_count, is_truncated = _build_review_parts(
             node=node,
             ref=ref,
             state=state,
             threads_for_review=threads_for_review.get(review_id, []),
             timeline_window=timeline_window,
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
-            show_details_blocks=show_details_blocks,
-            review_threads_window=review_threads_window,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             viewer_login=viewer_login,
-        )
-        minimized_hidden_count, minimized_hidden_reasons = _build_review_minimized_summary(
-            threads_for_review=threads_for_review.get(review_id, []),
-            show_resolved_details=show_resolved_details,
-            show_outdated_details=show_outdated_details,
-            show_minimized_details=show_minimized_details,
         )
         # Review content already uses structured folding (thread window, hidden comments, diff hunk window).
         # Avoid additional character-level clipping that can cut a thread in the middle.
@@ -2825,11 +2636,8 @@ def _parse_node(
             actor_login=actor_login,
             full_text=full_review,
             related_timestamps=_collect_review_comment_timestamps(threads_for_review.get(review_id, [])),
-            is_truncated=has_clipped_diff_hunk,
+            is_truncated=is_truncated,
             resolved_hidden_count=resolved_hidden_count,
-            minimized_hidden_count=minimized_hidden_count,
-            minimized_hidden_reasons=minimized_hidden_reasons,
-            details_collapsed_count=details_collapsed_count,
             auto_collapse_kind="review",
             last_edited_at=last_edited_at,
             thread_comment_edit_timestamps=_collect_review_comment_edit_timestamps(
@@ -3238,19 +3046,12 @@ def _build_review_parts(
     *,
     threads_for_review: list[dict[str, object]],
     timeline_window: TimelineWindow | None,
-    show_resolved_details: bool,
-    show_outdated_details: bool,
-    show_minimized_details: bool,
-    show_details_blocks: bool,
-    review_threads_window: int | None,
-    diff_hunk_lines: int | None,
+    expansion: TimelineExpansion,
     viewer_login: str | None,
-) -> tuple[tuple[ReviewPart, ...], int, bool, int]:
+) -> tuple[tuple[ReviewPart, ...], int, bool]:
     body = (_as_optional_str(node.get("body")) or "").strip()
-    details_collapsed_count = 0
-    if not show_details_blocks:
-        body, body_details_count = _collapse_details_blocks(body)
-        details_collapsed_count += body_details_count
+    if not expansion.details:
+        body = _collapse_details_blocks(body)
     review_in_window = _timestamp_matches_timeline_window(
         _parse_datetime(_as_optional_str(node.get("submittedAt"))),
         timeline_window,
@@ -3277,56 +3078,41 @@ def _build_review_parts(
         ):
             continue
         total_count += len(comment_nodes)
-        if is_resolved and not show_resolved_details and not thread_matches_window:
+        if is_resolved and not expansion.resolved and not thread_matches_window:
             resolved_hidden_count += len(comment_nodes)
             continue
         rendered_thread_index += 1
-        thread_lines, visible_comments, thread_has_clipped_diff_hunk, thread_details_collapsed_count = (
-            _render_review_thread_block(
-                thread_id=thread_id,
-                is_resolved=is_resolved,
-                thread_index=rendered_thread_index,
-                comments=comment_nodes,
-                ref=ref,
-                viewer_login=viewer_login,
-                show_outdated_details=show_outdated_details,
-                show_minimized_details=show_minimized_details,
-                show_details_blocks=show_details_blocks,
-                diff_hunk_lines=diff_hunk_lines,
-                timeline_window=timeline_window,
-                force_full_context=thread_matches_window,
-                matching_comment_count=matching_comment_count,
-            )
+        thread_lines, visible_comments, thread_has_clipped_diff_hunk = _render_review_thread_block(
+            thread_id=thread_id,
+            is_resolved=is_resolved,
+            thread_index=rendered_thread_index,
+            comments=comment_nodes,
+            ref=ref,
+            viewer_login=viewer_login,
+            expansion=expansion,
+            timeline_window=timeline_window,
+            force_full_context=thread_matches_window,
+            matching_comment_count=matching_comment_count,
         )
         thread_blocks.append(ReviewPart("\n".join(thread_lines), thread_id, rendered_thread_index))
         thread_visible_counts.append(visible_comments)
         rendered_comments += visible_comments
         has_clipped_diff_hunk = has_clipped_diff_hunk or thread_has_clipped_diff_hunk
-        details_collapsed_count += thread_details_collapsed_count
 
     shown_comments = rendered_comments
-    if review_threads_window is not None and review_threads_window > 0 and len(thread_blocks) > review_threads_window:
-        prefix_count = max(1, review_threads_window // 2)
-        suffix_count = max(1, review_threads_window - prefix_count)
-        hidden_threads = len(thread_blocks) - (prefix_count + suffix_count)
-        shown_comments = sum(thread_visible_counts[:prefix_count]) + sum(thread_visible_counts[-suffix_count:])
-        review_id = _as_optional_str(node.get("id")) or ""
-        if review_id and hidden_threads > 0:
-            hidden_start = prefix_count + 1
-            hidden_end = prefix_count + hidden_threads
-            hidden_label = str(hidden_start) if hidden_start == hidden_end else f"{hidden_start}-{hidden_end}"
-            expand_cmd = display_command_with(
-                f"pr review-expand {review_id} --pr {ref.number} --repo {ref.owner}/{ref.name}"
-            )
-            expand_hidden_cmd = display_command_with(
-                f"pr review-expand {review_id} --threads {hidden_start}-{hidden_end} --pr {ref.number} --repo {ref.owner}/{ref.name}"
-            )
-            gap = ReviewPart(
-                f"---\nHidden conversations: {hidden_label} ({hidden_threads} hidden)\n"
-                f"⏎ run `{expand_hidden_cmd}` to load hidden conversations only.\n"
-                f"⏎ run `{expand_cmd}` to load all conversations.\n---"
-            )
-            thread_blocks = [*thread_blocks[:prefix_count], gap, *thread_blocks[-suffix_count:]]
+    side = REVIEW_THREADS_PER_SIDE
+    has_gap = len(thread_blocks) > 2 * side
+    if has_gap:
+        shown_comments = sum(thread_visible_counts[:side]) + sum(thread_visible_counts[-side:])
+        start, end = side + 1, len(thread_blocks) - side
+        span = str(start) if start == end else f"{start}-{end}"
+        gap_text = f"Hidden conversations: {span}"
+        # A filtered timeline can number conversations differently from an unresolved review.
+        if not expansion.resolved and not (timeline_window and timeline_window.active):
+            read = display_command_with(f"read {node['id']} --threads {span}")
+            gap_text += f"\n⏎ run `{read}` for the hidden range."
+        gap = ReviewPart(f"---\n{gap_text}\n---")
+        thread_blocks = [*thread_blocks[:side], gap, *thread_blocks[-side:]]
 
     chunks: list[ReviewPart] = []
     if body:
@@ -3339,7 +3125,7 @@ def _build_review_parts(
 
     if not chunks:
         chunks.append(ReviewPart(f"review state: {state.lower()}"))
-    return tuple(chunks), resolved_hidden_count, has_clipped_diff_hunk, details_collapsed_count
+    return tuple(chunks), resolved_hidden_count, has_clipped_diff_hunk or has_gap
 
 
 def _render_review_thread_block(
@@ -3350,14 +3136,11 @@ def _render_review_thread_block(
     comments: list[object],
     ref: PullRequestRef,
     viewer_login: str | None,
-    show_outdated_details: bool,
-    show_minimized_details: bool,
-    show_details_blocks: bool,
-    diff_hunk_lines: int | None,
+    expansion: TimelineExpansion,
     timeline_window: TimelineWindow | None = None,
     force_full_context: bool = False,
     matching_comment_count: int = 0,
-) -> tuple[list[str], int, bool, int]:
+) -> tuple[list[str], int, bool]:
     header = f"- Thread[{thread_index}] {thread_id}"
     if force_full_context and timeline_window is not None and timeline_window.active:
         noun = "update" if matching_comment_count == 1 else "updates"
@@ -3366,48 +3149,36 @@ def _render_review_thread_block(
         header += " [resolved]"
     lines = [header]
     visible_comments = 0
-    minimized_hidden_count = 0
-    minimized_reasons: set[str] = set()
     has_clipped_diff_hunk = False
-    details_collapsed_count = 0
     for comment_index, raw_comment in enumerate(comments, start=1):
         comment = _as_dict(raw_comment, context="review comment")
         comment_id = _as_optional_str(comment.get("id")) or "(unknown comment id)"
         is_minimized = bool(comment.get("isMinimized"))
-        if is_minimized and not show_minimized_details:
-            minimized_hidden_count += 1
-            reasons: list[str] = []
+        if is_minimized and not expansion.minimized:
             reason = _format_minimized_reason(comment.get("minimizedReason"))
-            minimized_reasons.add(reason)
-            reasons.append(reason)
-            reason_text = ", ".join(sorted(set(reasons)))
-            comment_expand_cmd = display_command_with(
-                f"pr comment-expand {comment_id} --pr {ref.number} --repo {ref.owner}/{ref.name}"
-            )
-            lines.append(f"- [{comment_index}] (hidden comment: {reason_text})")
+            lines.append(f"- [{comment_index}] (hidden comment: {reason})")
             last_edited_at = _as_optional_str(comment.get("lastEditedAt"))
             if last_edited_at:
                 edited_window_marker = format_timeline_window_marker(_parse_datetime(last_edited_at), timeline_window)
                 lines.append(f"  Edited: {last_edited_at}{edited_window_marker}")
             lines.append(f"  ◌ comment_id: {comment_id}")
-            lines.append(f"  ⏎ run `{comment_expand_cmd}`")
             continue
-        comment_lines, comment_has_clipped_diff_hunk, comment_details_collapsed_count = _render_review_comment_block(
+        comment_lines, comment_has_clipped_diff_hunk = _render_review_comment_block(
             comment=comment,
             index=comment_index,
             include_diff_hunk=(comment_index == 1),
             ref=ref,
             viewer_login=viewer_login,
-            show_details_blocks=show_details_blocks,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expansion,
             timeline_window=timeline_window,
         )
         lines.extend(comment_lines)
         visible_comments += 1
         has_clipped_diff_hunk = has_clipped_diff_hunk or comment_has_clipped_diff_hunk
-        details_collapsed_count += comment_details_collapsed_count
+    if visible_comments < len(comments):
+        lines.append(f"  ⏎ run `{display_command_with(f'read {thread_id}')}`")
     if viewer_login is None:
-        return lines, visible_comments, has_clipped_diff_hunk, details_collapsed_count
+        return lines, visible_comments, has_clipped_diff_hunk
     reply_cmd = display_command_with(
         f"pr thread-reply {thread_id} --body '<reply>' --pr {ref.number} --repo {ref.owner}/{ref.name}"
     )
@@ -3422,34 +3193,7 @@ def _render_review_thread_block(
         lines.append(f"  ⏎ Unresolve via {display_command()}: `{unresolve_cmd}`")
     else:
         lines.append(f"  ⏎ Resolve via {display_command()}: `{resolve_cmd}`")
-    return lines, visible_comments, has_clipped_diff_hunk, details_collapsed_count
-
-
-def _build_review_minimized_summary(
-    *,
-    threads_for_review: list[dict[str, object]],
-    show_resolved_details: bool,
-    show_outdated_details: bool,
-    show_minimized_details: bool,
-) -> tuple[int, str | None]:
-    if show_minimized_details:
-        return 0, None
-    reasons: set[str] = set()
-    count = 0
-    for raw_thread in threads_for_review:
-        thread = _as_dict(raw_thread, context="review thread for minimized summary")
-        if bool(thread.get("isResolved")) and not show_resolved_details:
-            continue
-        for raw_comment in _as_list(thread.get("comments")):
-            comment = _as_dict(raw_comment, context="review comment for minimized summary")
-            is_minimized = bool(comment.get("isMinimized"))
-            if not (is_minimized and not show_minimized_details):
-                continue
-            count += 1
-            reasons.add(_format_minimized_reason(comment.get("minimizedReason")))
-    if count == 0:
-        return 0, None
-    return count, ", ".join(sorted(reasons))
+    return lines, visible_comments, has_clipped_diff_hunk
 
 
 def _collect_review_comment_timestamps(threads_for_review: list[dict[str, object]]) -> tuple[datetime, ...]:
@@ -3537,10 +3281,9 @@ def _render_review_comment_block(
     include_diff_hunk: bool = True,
     ref: PullRequestRef,
     viewer_login: str | None,
-    show_details_blocks: bool,
-    diff_hunk_lines: int | None,
+    expansion: TimelineExpansion,
     timeline_window: TimelineWindow | None = None,
-) -> tuple[list[str], bool, int]:
+) -> tuple[list[str], bool]:
     path = _as_optional_str(comment.get("path")) or "(unknown path)"
     line = _as_line_ref(comment)
     author = _get_actor_display(comment.get("author"))
@@ -3553,9 +3296,8 @@ def _render_review_comment_block(
     rendered_body = _strip_suggestion_blocks(body).strip()
     if not rendered_body and not suggestion_lines:
         rendered_body = body
-    details_collapsed_count = 0
-    if rendered_body and not show_details_blocks:
-        rendered_body, details_collapsed_count = _collapse_details_blocks(rendered_body)
+    if rendered_body and not expansion.details:
+        rendered_body = _collapse_details_blocks(rendered_body)
 
     outdated_badge = " [outdated]" if (bool(comment.get("outdated")) or bool(comment.get("isOutdated"))) else ""
     window_marker = format_timeline_window_marker(created_at_value, timeline_window)
@@ -3572,10 +3314,10 @@ def _render_review_comment_block(
         rendered_diff_hunk = diff_hunk
         shown_lines = len(diff_hunk.splitlines())
         total_lines = shown_lines
-        if diff_hunk_lines is not None and diff_hunk_lines > 0:
+        if expansion.diff_hunk_lines is not None and expansion.diff_hunk_lines > 0:
             rendered_diff_hunk, has_clipped_diff_hunk, shown_lines, total_lines = _clip_diff_hunk_lines(
                 diff_hunk=diff_hunk,
-                max_lines=diff_hunk_lines,
+                max_lines=expansion.diff_hunk_lines,
             )
         lines.append("  Diff Hunk:")
         lines.extend(_indented_fenced_block("diff", rendered_diff_hunk, indent="  "))
@@ -3600,7 +3342,7 @@ def _render_review_comment_block(
 
     if not body and not diff_hunk:
         lines.append("  (empty review comment)")
-    return lines, has_clipped_diff_hunk, details_collapsed_count
+    return lines, has_clipped_diff_hunk
 
 
 def _clip_diff_hunk_lines(diff_hunk: str, max_lines: int) -> tuple[str, bool, int, int]:
@@ -3696,21 +3438,14 @@ def _strip_suggestion_blocks(text: str) -> str:
     return "\n".join(out)
 
 
-def _collapse_details_blocks(text: str | None) -> tuple[str, int]:
-    if not text:
-        return "", 0
-    count = 0
-
+def _collapse_details_blocks(text: str | None) -> str:
     def repl(match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
         block = match.group(1) or ""
         summary_match = SUMMARY_RE.search(block)
         summary = _strip_html_tags(summary_match.group(1) if summary_match else "") or "details"
         return f"\n<details>\n<summary>{summary}</summary>\n(details body collapsed)\n</details>\n"
 
-    collapsed = DETAILS_BLOCK_RE.sub(repl, text)
-    return collapsed, count
+    return DETAILS_BLOCK_RE.sub(repl, text or "")
 
 
 def _strip_html_tags(text: str) -> str:

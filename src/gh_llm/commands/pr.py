@@ -3,7 +3,6 @@ import os
 import re
 import shlex
 import tempfile
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,10 +13,11 @@ from gh_llm.commands.options import (
     explicit_ref,
     maybe_resolve_subject,
     parse_auto_collapse_authors,
+    parse_expansion,
     parse_timeline_window,
-    raise_unknown_option_value,
     resolve_file_or_inline_text,
     resolve_subject,
+    show_sections,
     use_overview,
 )
 from gh_llm.commands.pr_merge import register_merge_parsers
@@ -29,9 +29,7 @@ from gh_llm.pager import DEFAULT_PAGE_SIZE, TimelinePager, build_context_from_me
 from gh_llm.pr_body import build_pull_request_body_scaffold, parse_required_sections
 from gh_llm.render import (
     render_checks_section,
-    render_comment_node_detail,
     render_description,
-    render_event_detail,
     render_event_detail_blocks,
     render_frontmatter,
     render_header,
@@ -50,38 +48,11 @@ if TYPE_CHECKING:
         PullRequestDiffFile,
         PullRequestMeta,
         ReviewThreadSummary,
-        TimelineContext,
         TimelinePage,
     )
 
-DEFAULT_DIFF_HUNK_LINES = 12
 DEFAULT_REVIEW_START_FILE_PAGE_SIZE = 5
 DEFAULT_NEARBY_THREAD_AUTO_CONTEXT_LINES = 3
-
-
-@dataclass(frozen=True)
-class _ExpandOptions:
-    resolved: bool = False
-    minimized: bool = False
-    details: bool = False
-
-
-@dataclass(frozen=True)
-class _ShowOptions:
-    meta: bool = True
-    description: bool = True
-    timeline: bool = True
-    checks: bool = True
-    actions: bool = False
-    mergeability: bool = True
-    stack: bool = True
-    threads: bool = False
-
-    @property
-    def only_threads(self) -> bool:
-        return self.threads and not any(
-            (self.meta, self.description, self.timeline, self.checks, self.actions, self.mergeability, self.stack)
-        )
 
 
 def register_pr_parser(subparsers: Any) -> None:
@@ -139,7 +110,6 @@ def register_pr_parser(subparsers: Any) -> None:
     timeline_expand_parser.add_argument(
         "--diff-hunk-lines",
         type=int,
-        default=DEFAULT_DIFF_HUNK_LINES,
         help="max lines for each review diff hunk (<=0 means full)",
     )
     add_timeline_window_arguments(timeline_expand_parser)
@@ -157,42 +127,6 @@ def register_pr_parser(subparsers: Any) -> None:
     details_expand_parser.add_argument("--page-size", type=int, help="timeline entries per page")
     add_timeline_window_arguments(details_expand_parser)
     details_expand_parser.set_defaults(handler=cmd_pr_details_expand)
-
-    review_expand_parser = pr_subparsers.add_parser(
-        "review-expand",
-        help="expand review conversations for one or more review IDs",
-    )
-    review_expand_parser.add_argument(
-        "review_ids",
-        nargs="+",
-        help="review ids, supports values like `PRR_xxx`, `PRR_xxx,PRR_yyy`",
-    )
-    review_expand_parser.add_argument("--pr", help="PR number/url/branch")
-    review_expand_parser.add_argument("--repo", help="repository in OWNER/REPO format")
-    review_expand_parser.add_argument("--page-size", type=int, help="timeline entries per page")
-    review_expand_parser.add_argument(
-        "--threads",
-        help="expand specific conversation range like 6-16 (1-based, within current review conversation order)",
-    )
-    review_expand_parser.add_argument(
-        "--diff-hunk-lines",
-        type=int,
-        default=DEFAULT_DIFF_HUNK_LINES,
-        help="max lines for each review diff hunk (<=0 means full)",
-    )
-    review_expand_parser.set_defaults(handler=cmd_pr_review_expand)
-
-    thread_expand_parser = pr_subparsers.add_parser("thread-expand", help="expand one review thread by thread ID")
-    thread_expand_parser.add_argument("thread_id", help="review thread id, e.g. PRRT_xxx")
-    thread_expand_parser.add_argument("--pr", help="PR number/url/branch")
-    thread_expand_parser.add_argument("--repo", help="repository in OWNER/REPO format")
-    thread_expand_parser.add_argument(
-        "--diff-hunk-lines",
-        type=int,
-        default=DEFAULT_DIFF_HUNK_LINES,
-        help="max lines for each review diff hunk (<=0 means full)",
-    )
-    thread_expand_parser.set_defaults(handler=cmd_pr_thread_expand)
 
     checks_parser = pr_subparsers.add_parser("checks", help="show CI check status for the PR")
     checks_parser.add_argument("--pr", help="PR number/url/branch")
@@ -265,12 +199,6 @@ def register_pr_parser(subparsers: Any) -> None:
     comment_edit_parser.add_argument("--pr", help="PR number/url/branch")
     comment_edit_parser.add_argument("--repo", help="repository in OWNER/REPO format")
     comment_edit_parser.set_defaults(handler=cmd_pr_comment_edit)
-
-    comment_expand_parser = pr_subparsers.add_parser("comment-expand", help="expand one comment by node id")
-    comment_expand_parser.add_argument("comment_id", help="comment id, e.g. IC_xxx or PRRC_xxx")
-    comment_expand_parser.add_argument("--pr", help="PR number/url/branch")
-    comment_expand_parser.add_argument("--repo", help="repository in OWNER/REPO format")
-    comment_expand_parser.set_defaults(handler=cmd_pr_comment_expand)
 
     review_start_parser = pr_subparsers.add_parser(
         "review-start",
@@ -367,27 +295,25 @@ def _resolve_review_submit_body(args: Any) -> str:
 
 def cmd_pr_view(args: Any) -> int:
     page_size = DEFAULT_PAGE_SIZE if args.page_size is None else int(args.page_size)
-    diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
-    expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
-    show = _parse_show_options(raw_values=list(getattr(args, "show", [])))
+    expand = parse_expansion(args)
     timeline_window = _resolve_timeline_window(args)
     auto_collapse_authors = _resolve_auto_collapse_authors(args)
     overview = use_overview(args, timeline_window)
-    if overview:
-        show = replace(show, timeline=False, threads=True)
-    client = GitHubClient(include_actions=show.actions)
+    show = show_sections(args, overview=overview)
+    only_threads = show == {"threads"}
+    client = GitHubClient(include_actions="actions" in show)
     pager = TimelinePager(client)
 
-    if args.json and not show.only_threads:
+    if args.json and not only_threads:
         raise RuntimeError("--json requires --show threads alone")
-    if args.expand_path and (not show.threads or args.json):
+    if args.expand_path and ("threads" not in show or args.json):
         raise RuntimeError("--expand-path needs a text thread index, use --show threads without --json")
-    if show.threads and timeline_window.active and not show.timeline:
+    if "threads" in show and timeline_window.active and "timeline" not in show:
         raise RuntimeError("the thread index covers the entire PR, use --show timeline for time filters")
-    direct = explicit_ref(args.pr, args.repo) if show.only_threads else None
+    direct = explicit_ref(args.pr, args.repo) if only_threads else None
     meta = None if direct else _resolve_pr_meta(client=client, args=args)
     thread_lines: list[str] = []
-    if show.threads:
+    if "threads" in show:
         ref = meta.ref if meta else direct
         assert ref
         thread_index = fetch_thread_index(
@@ -413,12 +339,14 @@ def cmd_pr_view(args: Any) -> int:
             if args.expand_path
             else None
         )
-        thread_lines = thread_index.render(standalone=not show.meta, expanded=expanded, paths=tuple(args.expand_path))
-        if show.only_threads:
+        thread_lines = thread_index.render(
+            standalone="meta" not in show, expanded=expanded, paths=tuple(args.expand_path)
+        )
+        if only_threads:
             print("\n".join(thread_lines))
             return 0
     assert meta
-    if show.stack or show.mergeability:
+    if show.intersection({"stack", "mergeability"}):
         meta = client.fetch_pull_request_stack(meta)
     context = build_context_from_meta(
         meta=meta,
@@ -432,21 +360,17 @@ def cmd_pr_view(args: Any) -> int:
         client.fetch_timeline_backward(meta.ref, DEFAULT_PAGE_SIZE, None, include_threads=False) if overview else None
     )
 
-    if show.timeline:
+    if "timeline" in show:
         context, first_page, last_page = pager.build_initial(
             meta,
             page_size=page_size,
             timeline_window=timeline_window,
-            show_resolved_details=expand.resolved,
-            show_outdated_details=True,
-            show_minimized_details=expand.minimized,
-            show_details_blocks=expand.details,
-            diff_hunk_lines=diff_hunk_lines,
+            expansion=expand,
             auto_collapse_authors=auto_collapse_authors,
         )
 
     checks = CheckResults(())
-    if (show.checks or show.mergeability) and meta.state == "OPEN":
+    if show.intersection({"checks", "mergeability"}) and meta.state == "OPEN":
         checks = client.fetch_checks(meta.ref, meta=meta)
 
     wrote_output = False
@@ -461,59 +385,50 @@ def cmd_pr_view(args: Any) -> int:
             print(line)
         wrote_output = True
 
-    if show.meta:
+    if "meta" in show:
         print_block(render_overview_header(meta, context.fetched_at) if overview else render_frontmatter(context))
-    if show.stack:
+    if "stack" in show:
         print_block(render_stack_section(context, show_absent=bool(getattr(args, "show", []))))
-    if show.description:
+    if "description" in show:
         print_block(render_description(context, preview=overview))
     if recent:
         print_block(render_recent(context, recent))
-    if show.timeline:
+    if "timeline" in show:
         assert first_page is not None
         print_block(
             render_history(
                 context,
                 first_page,
                 last_page,
-                lambda page: pager.fetch_page(
-                    meta,
-                    context,
-                    page,
-                    show_resolved_details=expand.resolved,
-                    show_outdated_details=True,
-                    diff_hunk_lines=diff_hunk_lines,
-                    show_minimized_details=expand.minimized,
-                    show_details_blocks=expand.details,
-                ),
+                lambda page: pager.fetch_page(meta, context, page, expansion=expand),
             )
         )
 
-    if show.checks and (not overview or meta.state == "OPEN"):
+    if "checks" in show and (not overview or meta.state == "OPEN"):
         print_block(
             render_checks_section(
                 context=context,
                 checks=checks,
                 show_all=False,
                 is_open=(meta.state == "OPEN"),
-                head_shown=show.meta and bool(context.head_ref_oid),
+                head_shown="meta" in show and bool(context.head_ref_oid),
             )
         )
-    if show.actions:
+    if "actions" in show:
         print_block(
             render_pr_actions(
                 context,
                 include_diff=True,
-                include_manage=show.actions,
+                include_manage=True,
             )
         )
-    if show.mergeability and (not overview or meta.state == "OPEN"):
+    if "mergeability" in show and (not overview or meta.state == "OPEN"):
         print_block(
             render_mergeability_section(
                 context=context,
                 checks=checks.items,
                 requirements_known=checks.requirements_known if checks.required_base_ref else None,
-                include_actions=show.actions,
+                include_actions="actions" in show,
             )
         )
 
@@ -524,8 +439,7 @@ def cmd_pr_view(args: Any) -> int:
 def cmd_pr_timeline_expand(args: Any) -> int:
     client = GitHubClient(include_actions=args.actions)
     pager = TimelinePager(client)
-    diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
-    expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
+    expand = parse_expansion(args)
     timeline_window = _resolve_timeline_window(args)
     page_size = getattr(args, "page_size", None)
     meta = _resolve_pr_meta(client=client, args=args)
@@ -534,11 +448,7 @@ def cmd_pr_timeline_expand(args: Any) -> int:
         page_size=DEFAULT_PAGE_SIZE if page_size is None else int(page_size),
         page=int(args.page),
         timeline_window=timeline_window,
-        show_resolved_details=expand.resolved,
-        show_outdated_details=True,
-        show_minimized_details=expand.minimized,
-        show_details_blocks=expand.details,
-        diff_hunk_lines=diff_hunk_lines,
+        expansion=expand,
         auto_collapse_authors=_resolve_auto_collapse_authors(args),
     )
 
@@ -553,131 +463,13 @@ def cmd_pr_timeline_expand(args: Any) -> int:
 
 def cmd_pr_details_expand(args: Any) -> int:
     client = GitHubClient(include_actions=False)
-    pager = TimelinePager(client)
-    context, meta = _resolve_context_and_meta(
-        client=client,
-        pager=pager,
-        args=args,
-        show_resolved_details=True,
-        show_outdated_details=True,
-        show_minimized_details=True,
-        show_details_blocks=True,
-        diff_hunk_lines=None,
+    event = TimelinePager(client).read_event(
+        _resolve_pr_meta(client=client, args=args),
+        index=args.index,
+        page_size=DEFAULT_PAGE_SIZE if args.page_size is None else args.page_size,
+        timeline_window=_resolve_timeline_window(args),
     )
-
-    index = int(args.index)
-    page_number = _resolve_timeline_page_for_index(context=context, index=index)
-    if page_number is None:
-        raise RuntimeError(f"invalid event index {index}, expected in 1..{context.total_count}")
-
-    page = pager.fetch_page(
-        meta=meta,
-        context=context,
-        page=page_number,
-        show_resolved_details=True,
-        show_outdated_details=True,
-        show_minimized_details=True,
-        show_details_blocks=True,
-        diff_hunk_lines=None,
-    )
-    try:
-        offset = page.absolute_indexes.index(index)
-    except ValueError:
-        raise RuntimeError("event index is outside loaded page range") from None
-
-    for line in render_event_detail_blocks(index=index, event=page.items[offset]):
-        print(line)
-    return 0
-
-
-def cmd_pr_review_expand(args: Any) -> int:
-    client = GitHubClient()
-    pager = TimelinePager(client)
-    context, meta = _resolve_context_and_meta(client=client, pager=pager, args=args)
-    review_ids = parse_review_ids(args.review_ids)
-    thread_range = _parse_thread_range(getattr(args, "threads", None))
-    diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
-    if diff_hunk_lines is not None:
-        print("Δ Diff hunk window is limited; rerun with `--diff-hunk-lines 0` for full review diff context.")
-        print()
-
-    if thread_range is not None:
-        start, end = thread_range
-        for review_id in review_ids:
-            print(f"## Review {review_id}")
-            lines = client.expand_review(
-                ref=meta.ref,
-                review_id=review_id,
-                thread_start=start,
-                thread_end=end,
-                show_resolved_details=False,
-                show_details_blocks=False,
-                diff_hunk_lines=diff_hunk_lines,
-            )
-            for line in lines:
-                print(line)
-            print()
-        return 0
-
-    matched: dict[str, tuple[int, TimelinePage]] = {}
-    for page_number in range(1, context.total_pages + 1):
-        page = pager.fetch_page(
-            meta=meta,
-            context=context,
-            page=page_number,
-            show_resolved_details=True,
-            show_outdated_details=True,
-            show_minimized_details=True,
-            show_details_blocks=False,
-            review_threads_window=None,
-            diff_hunk_lines=diff_hunk_lines,
-        )
-        for offset, event in enumerate(page.items):
-            if not event.kind.startswith("review/"):
-                continue
-            if event.source_id in review_ids:
-                event_index = page.absolute_indexes[offset]
-                matched[event.source_id] = (event_index, page)
-        if len(matched) == len(review_ids):
-            break
-
-    for review_id in review_ids:
-        item = matched.get(review_id)
-        if item is None:
-            print(f"## Review {review_id}")
-            print("(not found on this PR timeline)")
-            print()
-            continue
-
-        event_index, page = item
-        try:
-            offset = page.absolute_indexes.index(event_index)
-        except ValueError:
-            print(f"## Review {review_id}")
-            print("(not found on this PR timeline)")
-            print()
-            continue
-        event = page.items[offset]
-        for line in render_event_detail(index=event_index, event=event):
-            print(line)
-        print()
-
-    return 0
-
-
-def cmd_pr_thread_expand(args: Any) -> int:
-    client = GitHubClient()
-    meta = _resolve_pr_meta(client=client, args=args)
-    diff_hunk_lines = _resolve_diff_hunk_lines(args=args, default=DEFAULT_DIFF_HUNK_LINES)
-    review_id, lines = client.expand_review_thread(
-        ref=meta.ref,
-        thread_id=str(args.thread_id),
-        show_details_blocks=False,
-        diff_hunk_lines=diff_hunk_lines,
-    )
-    print(f"## Review Thread {args.thread_id}")
-    print(f"review_id: {review_id}")
-    for line in lines:
+    for line in render_event_detail_blocks(index=args.index, event=event):
         print(line)
     return 0
 
@@ -801,15 +593,6 @@ def cmd_pr_comment_edit(args: Any) -> int:
     updated_comment_id = client.edit_comment(comment_id=str(args.comment_id), body=_resolve_body_argument(args))
     print(f"comment: {updated_comment_id}")
     print("status: edited")
-    return 0
-
-
-def cmd_pr_comment_expand(args: Any) -> int:
-    client = GitHubClient()
-    _resolve_optional_pr(client=client, args=args)
-    node = client.fetch_comment_node(str(args.comment_id))
-    for line in render_comment_node_detail(str(args.comment_id), node):
-        print(line)
     return 0
 
 
@@ -1151,170 +934,12 @@ def cmd_pr_review_submit(args: Any) -> int:
     return 0
 
 
-def _resolve_context_and_meta(
-    *,
-    client: GitHubClient,
-    pager: TimelinePager,
-    args: Any,
-    show_resolved_details: bool = False,
-    show_outdated_details: bool = False,
-    show_minimized_details: bool = False,
-    show_details_blocks: bool = False,
-    diff_hunk_lines: int | None = DEFAULT_DIFF_HUNK_LINES,
-    auto_collapse_authors: tuple[str, ...] = (),
-) -> tuple[TimelineContext, PullRequestMeta]:
-    page_size = getattr(args, "page_size", None)
-    effective_page_size = DEFAULT_PAGE_SIZE if page_size is None else int(page_size)
-    meta = _resolve_pr_meta(client=client, args=args)
-    context, _, _ = pager.build_initial(
-        meta=meta,
-        page_size=effective_page_size,
-        timeline_window=_resolve_timeline_window(args),
-        show_resolved_details=show_resolved_details,
-        show_outdated_details=show_outdated_details,
-        show_minimized_details=show_minimized_details,
-        show_details_blocks=show_details_blocks,
-        diff_hunk_lines=diff_hunk_lines,
-        auto_collapse_authors=auto_collapse_authors,
-    )
-    return context, meta
-
-
 def _resolve_timeline_window(args: Any):
     return parse_timeline_window(after=getattr(args, "after", None), before=getattr(args, "before", None))
 
 
 def _resolve_auto_collapse_authors(args: Any) -> tuple[str, ...]:
     return parse_auto_collapse_authors(raw_values=list(getattr(args, "auto_collapse_author", [])))
-
-
-def _resolve_timeline_page_for_index(*, context: TimelineContext, index: int) -> int | None:
-    if context.timeline_filtered:
-        for page_number, page in context.filtered_pages.items():
-            if index in page.absolute_indexes:
-                return page_number
-        return None
-    if index < 1 or index > context.total_count:
-        return None
-    return ((index - 1) // context.page_size) + 1
-
-
-def _resolve_diff_hunk_lines(*, args: Any, default: int) -> int | None:
-    raw = getattr(args, "diff_hunk_lines", None)
-    if raw is None:
-        raw = default
-    value = int(raw)
-    if value <= 0:
-        return None
-    return value
-
-
-def _parse_expand_options(*, raw_values: list[str]) -> _ExpandOptions:
-    resolved = False
-    minimized = False
-    details = False
-
-    aliases: dict[str, str] = {
-        "resolved": "resolved",
-        "resolve": "resolved",
-        "resolved_comments": "resolved",
-        "resolved-comments": "resolved",
-        "minimized": "minimized",
-        "details": "details",
-        "detail": "details",
-        "all": "all",
-        "*": "all",
-    }
-    valid_values = ["resolved", "minimized", "details", "all"]
-    alias_values = [alias for alias in aliases if alias not in valid_values and alias != "*"]
-
-    for raw in raw_values:
-        for part in raw.split(","):
-            token = part.strip().lower()
-            if not token:
-                continue
-            normalized = aliases.get(token)
-            if normalized is None:
-                raise_unknown_option_value(
-                    flag="expand",
-                    token=token,
-                    valid_values=valid_values,
-                    alias_values=alias_values,
-                )
-            if normalized == "all":
-                resolved = True
-                minimized = True
-                details = True
-                continue
-            if normalized == "resolved":
-                resolved = True
-            elif normalized == "minimized":
-                minimized = True
-            elif normalized == "details":
-                details = True
-
-    return _ExpandOptions(resolved=resolved, minimized=minimized, details=details)
-
-
-def _parse_show_options(*, raw_values: list[str]) -> _ShowOptions:
-    if not raw_values:
-        return _ShowOptions()
-
-    selected: set[str] = set()
-    aliases: dict[str, set[str]] = {
-        "meta": {"meta"},
-        "description": {"description"},
-        "desc": {"description"},
-        "timeline": {"timeline"},
-        "threads": {"threads"},
-        "checks": {"checks"},
-        "actions": {"actions"},
-        "mergeability": {"mergeability"},
-        "merge": {"mergeability"},
-        "stack": {"stack"},
-        "summary": {"meta", "description"},
-        "all": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack", "threads"},
-        "*": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack", "threads"},
-    }
-    valid_values = [
-        "meta",
-        "description",
-        "timeline",
-        "threads",
-        "checks",
-        "actions",
-        "mergeability",
-        "stack",
-        "summary",
-        "all",
-    ]
-    alias_values = [alias for alias in aliases if alias not in valid_values and alias != "*"]
-
-    for raw in raw_values:
-        for part in raw.split(","):
-            token = part.strip().lower()
-            if not token:
-                continue
-            mapped = aliases.get(token)
-            if mapped is None:
-                raise_unknown_option_value(
-                    flag="show",
-                    token=token,
-                    valid_values=valid_values,
-                    alias_values=alias_values,
-                )
-            selected.update(mapped)
-
-    return _ShowOptions(
-        meta=("meta" in selected),
-        description=("description" in selected),
-        timeline=("timeline" in selected),
-        checks=("checks" in selected),
-        actions=("actions" in selected),
-        mergeability=("mergeability" in selected),
-        stack=("stack" in selected),
-        threads=("threads" in selected),
-    )
 
 
 def _resolve_pr_meta(*, client: GitHubClient, args: Any) -> PullRequestMeta:
@@ -2340,65 +1965,3 @@ def _validate_review_thread_target(
         side=resolved_start_side,
         commentable_lines=start_commentable_lines,
     )
-
-
-def parse_event_indexes(raw_indexes: list[str]) -> list[int]:
-    values: set[int] = set()
-    for raw in raw_indexes:
-        chunks = [chunk.strip() for chunk in raw.split(",") if chunk.strip()]
-        for chunk in chunks:
-            if "-" in chunk:
-                left, right = chunk.split("-", 1)
-                start = int(left)
-                end = int(right)
-                if start <= 0 or end <= 0:
-                    raise RuntimeError(f"invalid index range: {chunk}")
-                if start > end:
-                    start, end = end, start
-                values.update(range(start, end + 1))
-                continue
-            value = int(chunk)
-            if value <= 0:
-                raise RuntimeError(f"invalid event index: {value}")
-            values.add(value)
-
-    if not values:
-        raise RuntimeError("no valid event indexes provided")
-    return sorted(values)
-
-
-def parse_review_ids(raw_review_ids: list[str]) -> list[str]:
-    values: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_review_ids:
-        for token in [chunk.strip() for chunk in raw.split(",") if chunk.strip()]:
-            if not token.startswith("PRR_"):
-                raise RuntimeError(f"invalid review id: {token}")
-            if token in seen:
-                continue
-            seen.add(token)
-            values.append(token)
-    if not values:
-        raise RuntimeError("no valid review ids provided")
-    return values
-
-
-def _parse_thread_range(raw: str | None) -> tuple[int, int] | None:
-    if raw is None:
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    if "-" in text:
-        left, right = text.split("-", 1)
-    elif ".." in text:
-        left, right = text.split("..", 1)
-    else:
-        left, right = text, text
-    start = int(left)
-    end = int(right)
-    if start <= 0 or end <= 0:
-        raise RuntimeError(f"invalid thread range: {text}")
-    if start > end:
-        start, end = end, start
-    return start, end

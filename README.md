@@ -61,12 +61,14 @@ npx skills add https://github.com/ShigureLab/gh-llm --skill github-conversation
 
 ## Quick Start
 
-### Read one object
+### Read by ID or link
 
-For a known object, use its GitHub node ID or permalink directly. No repository checkout is needed.
+Pass one GitHub URL or one or more node IDs. Separate IDs with spaces or commas. IDs keep their first-seen order. Shared discussions appear in full only once. If any lookup fails, the command prints no partial results. No repository checkout is needed.
 
 ```bash
 gh-llm read PRRT_kwDOA-qtos7DOGdl
+gh-llm read PRR_xxx PRR_yyy
+gh-llm read PRR_xxx --threads 6-16
 gh-llm read 'https://github.com/PaddlePaddle/Paddle/pull/80088#discussion_r4897518788'
 gh-llm read 'https://github.com/ShigureLab/gh-llm/issues/44#issuecomment-4233372686'
 ```
@@ -78,7 +80,9 @@ gh-llm read 'https://github.com/ShigureLab/gh-llm/issues/44#issuecomment-4233372
 | `IC_` or `#issuecomment-…`                                       | One issue or PR comment with attribution and edit time               |
 | Bare github.com issue or PR URL                                  | Same overview as `view`                                              |
 
-Full reads show source Markdown, including minimized content with a label. The first and last excerpts in a thread index can omit important context. Follow the ID before quoting a suggestion or deciding whether a finding was addressed.
+By default a review includes resolved conversations. Use `--threads N` or `--threads N-M` to select only unresolved conversations within each review. Numbering starts at 1 in PR thread order and includes both endpoints.
+
+Full reads show source Markdown, including minimized content with a label. Follow the ID before quoting a suggestion or deciding whether a finding was addressed. To limit the diff excerpt, use `--diff-hunk-lines` on the timeline.
 
 ### PR Reading
 
@@ -106,14 +110,6 @@ gh-llm pr timeline-expand 2 --pr 77900 --repo PaddlePaddle/Paddle --expand all
 # Auto-collapse noisy comment/review authors in timeline output
 gh-llm pr view 77900 --repo PaddlePaddle/Paddle --auto-collapse-author PaddlePaddle-bot
 gh-llm pr timeline-expand 2 --pr 77900 --repo PaddlePaddle/Paddle --auto-collapse-author PaddlePaddle-bot,other-bot
-
-# Show full content for one comment node id
-gh-llm pr comment-expand IC_xxx --pr 77900 --repo PaddlePaddle/Paddle
-
-# Expand resolved review details in batch
-gh-llm pr review-expand PRR_xxx,PRR_yyy --pr 77900 --repo PaddlePaddle/Paddle
-# Expand only a conversation range (e.g. hidden middle part)
-gh-llm pr review-expand PRR_xxx --threads 6-16 --pr 77900 --repo PaddlePaddle/Paddle
 
 # Checks
 gh-llm pr checks --pr 77900 --repo PaddlePaddle/Paddle
@@ -185,7 +181,7 @@ gh-llm issue view 77924 --repo PaddlePaddle/Paddle --after 2026-04-08T02:41:17Z
 gh-llm issue timeline-expand 2 --issue 77924 --repo PaddlePaddle/Paddle
 gh-llm issue timeline-expand 2 --issue 77924 --repo PaddlePaddle/Paddle --after 2026-04-08T02:41:17Z
 gh-llm issue view 77924 --repo PaddlePaddle/Paddle --auto-collapse-author PaddlePaddle-bot
-gh-llm issue comment-expand IC_xxx --issue 77924 --repo PaddlePaddle/Paddle
+gh-llm read IC_xxx
 gh-llm issue view 77924 --repo PaddlePaddle/Paddle --expand minimized,details
 gh-llm issue view 77924 --repo PaddlePaddle/Paddle --show meta,description
 ```
@@ -310,11 +306,11 @@ gh-llm pr review-comment \
 
 For a replacement spanning multiple original lines, add `--start-line <first_line>` and use `--line <last_line>` for the continuous range. Include the full replacement for that range in the suggestion block. Reuse `--head <head_sha>` from `review-start` to reject stale review locations. A successful suggestion comment reports `status: commented` and returns the thread/comment IDs.
 
-To reply to an existing suggestion, read its thread first and reply in the same thread:
+Read the full thread before replying to an existing suggestion.
 
 ```bash
-gh-llm pr thread-expand <PRRT_id> --pr <pr> --repo <owner/repo>
-gh-llm pr thread-reply <PRRT_id> --body-file reply.md --pr <pr> --repo <owner/repo>
+gh-llm read "$thread"
+gh-llm pr thread-reply "$thread" --body-file reply.md --pr "$pr" --repo "$repo"
 ```
 
 State whether the suggestion was adopted, adapted, or declined, with the relevant commit or validation. Wait for `status: replied` before treating the reply as sent.

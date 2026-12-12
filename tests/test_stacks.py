@@ -13,6 +13,7 @@ from gh_llm.models import (
     PullRequestStack,
     StackEntry,
     TimelineContext,
+    TimelineExpansion,
 )
 from gh_llm.pager import build_context_from_meta
 from gh_llm.render import render_mergeability_section
@@ -400,12 +401,7 @@ def test_base_change_event_uses_historical_refs() -> None:
         ref=REF,
         threads_for_review={},
         timeline_window=None,
-        show_resolved_details=False,
-        show_outdated_details=False,
-        show_minimized_details=False,
-        show_details_blocks=False,
-        review_threads_window=None,
-        diff_hunk_lines=None,
+        expansion=TimelineExpansion(),
         viewer_login="",
         subject_kind="pr",
     )

@@ -5,7 +5,7 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from gh_llm.models import PullRequestRef, TimelineWindow
+from gh_llm.models import DEFAULT_TIMELINE_EXPANSION, PullRequestRef, TimelineExpansion, TimelineWindow
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,6 +40,68 @@ def add_timeline_window_arguments(parser: Any) -> None:
         "--before",
         help="only include timeline events strictly before this ISO 8601 / RFC3339 timestamp",
     )
+
+
+def _selections(flag: str, raw_values: list[str], choices: list[str], aliases: dict[str, str]) -> set[str]:
+    selected: set[str] = set()
+    for raw in raw_values:
+        for part in raw.split(","):
+            token = part.strip().lower()
+            if not token:
+                continue
+            name = aliases.get(token, token)
+            if name in {"*", "all"}:
+                selected.update(choices)
+            elif name in choices:
+                selected.add(name)
+            else:
+                raise_unknown_option_value(
+                    flag=flag, token=token, valid_values=[*choices, "all"], alias_values=list(aliases)
+                )
+    return selected
+
+
+def parse_expansion(args: Any) -> TimelineExpansion:
+    choices = ["minimized", "details"]
+    aliases = {"detail": "details"}
+    limit = None
+    if args.command == "pr":
+        choices.insert(0, "resolved")
+        aliases.update(dict.fromkeys(("resolve", "resolved_comments", "resolved-comments"), "resolved"))
+        limit = DEFAULT_TIMELINE_EXPANSION.diff_hunk_lines if args.diff_hunk_lines is None else args.diff_hunk_lines
+    selected = _selections("expand", args.expand, choices, aliases)
+    return TimelineExpansion(
+        resolved="resolved" in selected,
+        minimized="minimized" in selected,
+        details="details" in selected,
+        diff_hunk_lines=limit if limit and limit > 0 else None,
+    )
+
+
+def show_sections(args: Any, *, overview: bool) -> set[str]:
+    pr = args.command == "pr"
+    if not args.show:
+        sections = {"meta", "description"}
+        if pr:
+            sections.update(("checks", "mergeability", "stack"))
+        if not overview:
+            sections.add("timeline")
+        elif pr:
+            sections.add("threads")
+        return sections
+
+    choices = ["meta", "description", "timeline"]
+    aliases = {"desc": "description"}
+    if pr:
+        choices.extend(("threads", "checks", "actions", "mergeability", "stack"))
+        aliases["merge"] = "mergeability"
+    else:
+        choices.append("actions")
+    selected = _selections("show", args.show, [*choices, "summary"], aliases)
+    if "summary" in selected:
+        selected.remove("summary")
+        selected.update(("meta", "description"))
+    return selected
 
 
 def use_overview(args: Any, window: TimelineWindow) -> bool:

@@ -3,6 +3,26 @@ import argparse
 import pytest
 
 from gh_llm.commands import options as command_options
+from gh_llm.models import TimelineExpansion
+
+
+def test_repeated_options_keep_aliases_and_pr_scope() -> None:
+    args = argparse.Namespace(
+        command="pr", show=["summary,threads", "merge"], expand=["resolved-comments", "Detail"], diff_hunk_lines=0
+    )
+    assert command_options.show_sections(args, overview=False) == {"meta", "description", "threads", "mergeability"}
+    assert command_options.parse_expansion(args) == TimelineExpansion(resolved=True, details=True)
+    args.command = "issue"
+    with pytest.raises(RuntimeError, match="unknown show option: threads"):
+        command_options.show_sections(args, overview=False)
+    with pytest.raises(RuntimeError, match="unknown expand option: resolved-comments"):
+        command_options.parse_expansion(args)
+
+
+def test_issue_wildcards_only_include_issue_sections() -> None:
+    args = argparse.Namespace(command="issue", show=["*"], expand=["all"])
+    assert command_options.show_sections(args, overview=False) == {"meta", "description", "timeline", "actions"}
+    assert command_options.parse_expansion(args) == TimelineExpansion(minimized=True, details=True)
 
 
 def test_add_body_input_arguments_preserves_optional_default() -> None:
