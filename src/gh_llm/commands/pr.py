@@ -39,6 +39,7 @@ from gh_llm.render import (
     render_pr_actions,
 )
 from gh_llm.stack_render import render_stack_section
+from gh_llm.threads import explicit_ref, fetch_thread_index
 
 if TYPE_CHECKING:
     from gh_llm.models import (
@@ -70,6 +71,13 @@ class _ShowOptions:
     actions: bool = True
     mergeability: bool = True
     stack: bool = True
+    threads: bool = False
+
+    @property
+    def only_threads(self) -> bool:
+        return self.threads and not any(
+            (self.meta, self.description, self.timeline, self.checks, self.actions, self.mergeability, self.stack)
+        )
 
 
 def register_pr_parser(subparsers: Any) -> None:
@@ -88,7 +96,7 @@ def register_pr_parser(subparsers: Any) -> None:
         "--show",
         action="append",
         default=[],
-        help="show regions: meta, description, timeline, checks, actions, mergeability, stack, all (comma-separated or repeatable)",
+        help="show regions: meta, description, summary, threads, timeline, checks, actions, mergeability, stack, all (comma-separated or repeatable)",
     )
     view_parser.add_argument(
         "--expand",
@@ -104,6 +112,7 @@ def register_pr_parser(subparsers: Any) -> None:
     )
     add_timeline_window_arguments(view_parser)
     add_auto_collapse_author_argument(view_parser)
+    view_parser.add_argument("--json", action="store_true", help="structured output for --show threads alone")
     view_parser.set_defaults(handler=cmd_pr_view)
 
     timeline_expand_parser = pr_subparsers.add_parser("timeline-expand", help="expand a specific timeline page")
@@ -354,7 +363,31 @@ def cmd_pr_view(args: Any) -> int:
     client = GitHubClient()
     pager = TimelinePager(client)
 
-    meta = _resolve_pr_meta(client=client, args=args)
+    if args.json and not show.only_threads:
+        raise RuntimeError("--json requires --show threads alone")
+    if show.threads and timeline_window.active and not show.timeline:
+        raise RuntimeError("the thread index covers the entire PR, use --show timeline for time filters")
+    direct = explicit_ref(args.pr, args.repo) if show.only_threads else None
+    meta = None if direct else _resolve_pr_meta(client=client, args=args)
+    index = None
+    if show.threads:
+        ref = meta.ref if meta else direct
+        assert ref
+        index = fetch_thread_index(
+            ref,
+            expected_head=meta.head_ref_oid if meta else None,
+            show_resolved=expand.resolved,
+            show_minimized=expand.minimized,
+            show_details=expand.details,
+            collapse_authors=auto_collapse_authors,
+        )
+        if show.only_threads:
+            if args.json:
+                print(json.dumps(index.to_dict(), ensure_ascii=False))
+            else:
+                print("\n".join(index.render(standalone=True)))
+            return 0
+    assert meta
     if show.stack or show.mergeability:
         meta = client.fetch_pull_request_stack(meta)
     context = build_context_from_meta(
@@ -398,6 +431,8 @@ def cmd_pr_view(args: Any) -> int:
         print_block(render_stack_section(context, show_absent=bool(getattr(args, "show", []))))
     if show.description:
         print_block(render_description(context))
+    if index:
+        print_block(index.render(standalone=not show.meta))
     if show.timeline:
         assert first_page is not None
         print_block(["## Timeline"])
@@ -1215,16 +1250,28 @@ def _parse_show_options(*, raw_values: list[str]) -> _ShowOptions:
         "description": {"description"},
         "desc": {"description"},
         "timeline": {"timeline"},
+        "threads": {"threads"},
         "checks": {"checks"},
         "actions": {"actions"},
         "mergeability": {"mergeability"},
         "merge": {"mergeability"},
         "stack": {"stack"},
         "summary": {"meta", "description"},
-        "all": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack"},
-        "*": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack"},
+        "all": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack", "threads"},
+        "*": {"meta", "description", "timeline", "checks", "actions", "mergeability", "stack", "threads"},
     }
-    valid_values = ["meta", "description", "timeline", "checks", "actions", "mergeability", "stack", "summary", "all"]
+    valid_values = [
+        "meta",
+        "description",
+        "timeline",
+        "threads",
+        "checks",
+        "actions",
+        "mergeability",
+        "stack",
+        "summary",
+        "all",
+    ]
     alias_values = [alias for alias in aliases if alias not in valid_values and alias != "*"]
 
     for raw in raw_values:
@@ -1250,6 +1297,7 @@ def _parse_show_options(*, raw_values: list[str]) -> _ShowOptions:
         actions=("actions" in selected),
         mergeability=("mergeability" in selected),
         stack=("stack" in selected),
+        threads=("threads" in selected),
     )
 
 
