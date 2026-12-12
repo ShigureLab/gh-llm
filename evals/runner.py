@@ -40,12 +40,14 @@ def measure(
     task: Task,
     *,
     legacy: bool = False,
+    replay: Replay | None = None,
     count_tokens: Callable[[str], int] | None = None,
 ) -> tuple[Result, str]:
     from gh_llm import cli, pager
 
     commands = task.legacy_commands if legacy and task.legacy_commands else task.commands
-    replay = Replay(task.scene)
+    if replay is None:
+        replay = Replay(task.scene)
     errors = []
     outputs = []
     parts = []

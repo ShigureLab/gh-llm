@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from statistics import median
 
+from . import sweep
 from .runner import METRICS, Result, compare, measure
 from .tasks import TASKS
 
@@ -25,6 +26,8 @@ def reference_results(args: argparse.Namespace) -> dict[str, Result]:
         command.append("--tokens")
     if args.legacy:
         command.append("--legacy")
+    if args.sweep:
+        command.append("--sweep")
     payload = subprocess.check_output(command, cwd=ROOT)
     return {name: Result(**row) for name, row in json.loads(payload)["results"].items()}
 
@@ -58,7 +61,8 @@ def main() -> int:
     parser.add_argument(
         "--legacy", action="store_true", help="use original commands for the baseline or a standalone run"
     )
-    parser.add_argument("--case", choices=[t.name for t in TASKS], help="show one complete transcript")
+    parser.add_argument("--case", help="show one complete transcript by task name")
+    parser.add_argument("--sweep", action="store_true", help="vary input sizes, pagination and review density")
     parser.add_argument("--tokens", action="store_true", help="measure o200k_base tokens using tiktoken")
     parser.add_argument("--json", action="store_true", help="write machine-readable measurements to stdout")
     parser.add_argument("--strict", action="store_true", help="require complete evidence on every task")
@@ -99,12 +103,13 @@ def main() -> int:
             title = f"gh-llm {__version__} · {'legacy' if legacy else 'candidate'}"
             print(f"{title} vs {args.baseline}" if args.baseline else title)
             print(f"{'task':20} {'turns':>5} {'gh':>4} {'bytes':>8} {'tokens':>7}  evidence / cost")
-        for task in TASKS:
+        cases = sweep.examples() if args.sweep else ((task, None) for task in TASKS)
+        for task, replay in cases:
             if args.case and task.name != args.case:
                 continue
             if task.name in results:
                 parser.error(f"duplicate task name {task.name}")
-            result, trace = measure(task, legacy=legacy, count_tokens=counter)
+            result, trace = measure(task, legacy=legacy, replay=replay, count_tokens=counter)
             results[task.name] = result
             old = baseline.get(task.name)
             if old is not None:
@@ -130,6 +135,8 @@ def main() -> int:
                     print("  " + ", ".join(result.errors[:5]))
                 if args.case:
                     print(f"\n{task.question}\n\n{trace}")
+    if not results:
+        parser.error(f"unknown task: {args.case}")
     if args.baseline and results.keys() != baseline.keys():
         parser.error("baseline and candidate task names differ")
     if args.json:

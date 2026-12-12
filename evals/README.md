@@ -17,6 +17,16 @@ python -m evals --ref main --legacy --case history
 
 Run `just eval` for strict evidence checks with token counting. Use `just eval --baseline REF` to check cost regressions as well. On a pull request, CI compares against its base commit using the same commands. To compare with a release that needs the older commands, run `just eval --baseline v0.1.20 --legacy` with the tag available locally.
 
+## Vary the inputs
+
+[The sweep](sweep.py) repeats reads as a third party, varying timeline length, edits, description size, reply depth and the proportion of unresolved threads. It includes inputs immediately before and after page boundaries. Both suites use the same evidence and cost checks in CI.
+
+```sh
+just eval --sweep
+just eval --sweep --baseline main
+python -m evals --sweep --case full-101
+```
+
 ## Scoring
 
 Evidence is checked only in command responses, including the expected exit status, required and forbidden text, and exactly-once matches. Cost covers the entire session, including commands, stdout and stderr. We count CLI turns, calls to `gh` and UTF-8 bytes. Add `--tokens` with `tiktoken` installed to count `o200k_base` tokens. The first tokenized run may download the vocabulary.

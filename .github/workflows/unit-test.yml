@@ -50,7 +50,9 @@ jobs:
         if: matrix.python-version == '3.14'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'HEAD^' }}
-        run: just eval --baseline "$BASE"
+        run: |
+          just eval --baseline "$BASE"
+          just eval --sweep --baseline "$BASE"
 
       - name: e2e extension entrypoint
         env:
