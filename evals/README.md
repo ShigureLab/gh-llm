@@ -4,7 +4,7 @@ Each question in [tasks.py](tasks.py) specifies a fixture, a sequence of CLI com
 
 ## Run
 
-Run from the repository root with Python 3.14 or later. [Replay](replay.py) simulates GitHub locally. The CLI runs normally, including its follow-up reads and pagination.
+Run from the repository root with Python 3.14 or later. [Replay](replay.py) simulates GitHub locally. The CLI runs normally, including its follow-up reads and pagination. Each task runs a scripted sequence of commands. Replay intercepts `gh` calls and returns fixtures. The checks use local text matches and tokenization, with no model requests or billable model tokens.
 
 ```sh
 python -m evals --strict
@@ -19,7 +19,7 @@ Run `just eval` for strict evidence checks with token counting. Use `just eval -
 
 ## Vary the inputs
 
-[The sweep](sweep.py) repeats reads as a third party, varying timeline length, edits, description size, reply depth and the proportion of unresolved threads. It includes inputs immediately before and after page boundaries. Both suites use the same evidence and cost checks in CI.
+[The sweep](sweep.py) repeats reads as a third party, varying timeline length, edits, description size, reply depth and the proportion of unresolved threads. It includes inputs immediately before and after page boundaries. CI runs both suites on Python 3.14 only. A faster overview can still lose a reply on a later page. The sweep checks these cases against the same base commit.
 
 ```sh
 just eval --sweep
@@ -29,7 +29,7 @@ python -m evals --sweep --case full-101
 
 ## Scoring
 
-Evidence is checked only in command responses, including the expected exit status, required and forbidden text, and exactly-once matches. Cost covers the entire session, including commands, stdout and stderr. We count CLI turns, calls to `gh` and UTF-8 bytes. Add `--tokens` with `tiktoken` installed to count `o200k_base` tokens. The first tokenized run may download the vocabulary.
+Evidence is checked only in command responses, including the expected exit status, required and forbidden text, and exactly-once matches. Cost covers the entire session, including commands, stdout and stderr. We count CLI turns, calls to `gh` and UTF-8 bytes. Add `--tokens` with `tiktoken` installed to count `o200k_base` tokens. The first tokenized run may download the package and vocabulary. The counts estimate context size for an agent reading the transcript.
 
 With a baseline, a new evidence failure or an increase in any cost on a previously complete task fails the run. A repaired task has no valid prior cost to beat. Add `--strict` to require complete evidence on every task, including those that the baseline cannot answer. Totals and median percentage changes cover only the tasks with complete answers on both sides.
 
