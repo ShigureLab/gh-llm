@@ -1,0 +1,80 @@
+from dataclasses import replace
+
+import pytest
+
+from evals.replay import Replay
+from evals.runner import Result, compare, measure, validate
+from evals.tasks import PR, TASKS, Task
+
+
+def test_task_names_are_unique() -> None:
+    names = [task.name for task in TASKS]
+    assert len(names) == len(set(names))
+
+
+@pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
+def test_replay_measures_the_entire_route(task: Task) -> None:
+    actual, trace = measure(task)
+    assert actual.turns == len(task.commands)
+    assert actual.gh_calls > 0
+    assert actual.utf8 == len(trace.encode())
+
+
+def test_alternate_route_is_part_of_the_question() -> None:
+    task = Task(
+        "renamed",
+        "Who opened it?",
+        "small",
+        (f"{PR} --show meta",),
+        ("alice",),
+        legacy_commands=(f"{PR} --show summary",),
+    )
+    _, current = measure(task)
+    _, legacy = measure(task, legacy=True)
+    assert current.startswith(f"gh-llm {PR} --show meta\n")
+    assert legacy.startswith(f"gh-llm {PR} --show summary\n")
+
+
+def test_replay_respects_requested_sizes_and_cursor_variables() -> None:
+    replay = Replay("many")
+    query = """query { repository { pullRequest(number: 20) {
+        reviewThreads (after: $cursor, first: $count) {
+            nodes { id comments(first: 2) { nodes { id } } }
+            pageInfo { endCursor }
+        }
+    } } }"""
+    first = replay.graphql(query, {"count": "2"})["data"]["repository"]["pullRequest"]["reviewThreads"]
+    assert len(first["nodes"]) == 2
+    assert len(first["nodes"][0]["comments"]["nodes"]) == 2
+    params = {"count": "1", "cursor": first["pageInfo"]["endCursor"]}
+    following = replay.graphql(query, params)["data"]["repository"]["pullRequest"]["reviewThreads"]
+    assert [node["id"] for node in following["nodes"]] == [replay.threads[2]["id"]]
+
+
+def test_evidence_uses_responses_and_cost_includes_commands() -> None:
+    task = Task("test", "Read something", "small", (f"{PR} --show meta",), ("--show meta",))
+    result, trace = measure(task, count_tokens=len)
+    assert result.errors == ["missing --show meta"]
+    assert result.tokens == len(trace)
+    assert result.utf8 == len(trace.encode())
+
+
+def test_no_cheap_credit_for_dropped_evidence_or_more_round_trips() -> None:
+    ref = Result([], 1, 2, 100, 30)
+    assert compare(replace(ref, errors=["lost body"], tokens=1), ref, strict=False)
+    assert compare(replace(ref, turns=2, tokens=1), ref, strict=False)
+    assert compare(replace(ref, gh_calls=3, tokens=1), ref, strict=False)
+    assert compare(replace(ref, tokens=31), ref, strict=False)
+    incomplete = replace(ref, errors=["truncated"])
+    assert compare(incomplete, incomplete, strict=True)
+    assert not compare(ref, incomplete, strict=True)
+    task = Task("test", "test", "small", (), ("good",), ("bad",), ("unique",))
+    assert len(validate(task, "bad unique unique")) == 3
+
+
+def test_replay_rejects_mutations_and_unknown_processes() -> None:
+    replay = Replay("small")
+    with pytest.raises(AssertionError, match="only read"):
+        replay(["gh", "api", "graphql", "-f", "query=mutation{anything}"])
+    with pytest.raises(AssertionError, match="unexpected command"):
+        replay(["gh", "pr", "comment"])
