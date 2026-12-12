@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING
 
-from gh_llm.invocation import display_command_with
 from gh_llm.merge_render import render_merge_actions
 
 if TYPE_CHECKING:
@@ -15,7 +14,6 @@ def render_stack_section(context: TimelineContext, *, show_absent: bool = False)
         return ["## Stack", "Native stack metadata is unavailable on this GitHub server."]
     if stack is None:
         return ["## Stack", "(not in a native stack)"] if show_absent else []
-    repo = f"{context.owner}/{context.name}"
     lines = [
         "## Stack",
         f"Stack #{stack.number}: layer {stack.position}/{stack.size}; target: `{stack.base_ref_name}`",
@@ -35,15 +33,15 @@ def render_stack_section(context: TimelineContext, *, show_absent: bool = False)
         lines.append(f"   {details}; head: {entry.head_ref_oid or 'UNKNOWN'}")
     if not stack.complete:
         lines.append("Stack entries are incomplete; merge readiness is unknown.")
-    lines.append(
-        f"⏎ inspect a layer: `{display_command_with(f'pr view <pr_number> --repo {repo} --show meta,checks,mergeability')}`"
-    )
-    lines.append(f"⏎ layer diff: `{display_command_with(f'pr review-start --pr <pr_number> --repo {repo}')}`")
     return lines
 
 
 def render_stack_mergeability(
-    context: TimelineContext, checks: Sequence[CheckItem], *, requirements_known: bool | None = None
+    context: TimelineContext,
+    checks: Sequence[CheckItem],
+    *,
+    requirements_known: bool | None = None,
+    include_actions: bool = True,
 ) -> list[str]:
     stack = context.stack
     assert stack is not None
@@ -97,7 +95,7 @@ def render_stack_mergeability(
     lines.append(
         "GitHub evaluates stack rules against the target branch. Optional CI failures alone are not merge blockers."
     )
-    if not blockers and not unknown:
+    if include_actions and not blockers and not unknown:
         lines.extend(render_merge_actions(context))
     lines.append("")
     return lines

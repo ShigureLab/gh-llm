@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING, cast
 from gh_llm.commands.options import format_timeline_window_marker, format_timestamp_utc, parse_timeline_window
 from gh_llm.invocation import display_command, display_command_with
 from gh_llm.merge_render import render_merge_actions
+from gh_llm.pager import DEFAULT_PAGE_SIZE
+from gh_llm.previews import TIMELINE_PREVIEW_CHARS, description_excerpt, inline_excerpt
 from gh_llm.stack_render import render_stack_mergeability
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from string.templatelib import Template
+    from collections.abc import Callable, Sequence
 
-    from gh_llm.models import CheckItem, CheckResults, TimelineContext, TimelineEvent, TimelinePage
+    from gh_llm.models import CheckItem, CheckResults, PullRequestMeta, TimelineContext, TimelineEvent, TimelinePage
 
 
 DETAILS_BLOCK_RE = re.compile(r"(?is)<details\b[^>]*>(.*?)</details>")
@@ -22,6 +23,23 @@ SUMMARY_RE = re.compile(r"(?is)<summary\b[^>]*>(.*?)</summary>")
 
 def render_header(context: TimelineContext) -> list[str]:
     return [*render_frontmatter(context), "", *render_description(context)]
+
+
+def render_overview_header(meta: PullRequestMeta, fetched_at: str) -> list[str]:
+    status = f"{meta.state} · draft" if meta.is_draft else meta.state
+    labels = f" · {', '.join(meta.labels)}" if meta.labels else ""
+    lines = [f"# {meta.title}", f"{meta.url} · {status} · @{meta.author}{labels}"]
+    if meta.kind == "pr":
+        branch = meta.head_ref_name or "?"
+        if meta.head_ref_repo and meta.head_ref_repo != f"{meta.ref.owner}/{meta.ref.name}":
+            branch = f"{meta.head_ref_repo}:{branch}"
+        if meta.head_ref_deleted:
+            branch += " [deleted]"
+        noun = "file" if meta.changed_files == 1 else "files"
+        files = f" · {meta.changed_files} {noun}" if meta.changed_files is not None else ""
+        lines.append(f"{meta.base_ref_name or '?'} ← {branch}{files} · head {meta.head_ref_oid or 'UNKNOWN'}")
+    lines.append(f"updated_at: {meta.updated_at} · fetched_at: {fetched_at}")
+    return lines
 
 
 def render_frontmatter(context: TimelineContext) -> list[str]:
@@ -36,7 +54,7 @@ def render_frontmatter(context: TimelineContext) -> list[str]:
         f"author: {context.author}",
         f"state: {context.state}",
         f"labels: {json.dumps(list(context.labels), ensure_ascii=False)}",
-        f"draft: {str(context.is_draft).lower()}",
+        *([] if is_issue else [f"draft: {str(context.is_draft).lower()}"]),
         f"updated_at: {context.updated_at}",
         f"fetched_at: {context.fetched_at}",
     ]
@@ -61,7 +79,8 @@ def render_frontmatter(context: TimelineContext) -> list[str]:
             ]
         )
     if context.kind == "pr":
-        lines.append(f"is_merged: {str(context.is_merged).lower()}")
+        if context.is_merged and context.state != "MERGED":
+            lines.append("is_merged: true")
         if context.head_ref_repo:
             lines.append(f"head_ref_repo: {context.head_ref_repo}")
         if context.head_ref_name:
@@ -101,9 +120,14 @@ def render_diff_actions(context: TimelineContext) -> list[str]:
     return lines
 
 
-def render_description(context: TimelineContext) -> list[str]:
+def render_description(context: TimelineContext, *, preview: bool = False) -> list[str]:
     description = context.body.strip() or "(no description)"
     repo = f"{context.owner}/{context.name}"
+    continuation = []
+    description, partial = description_excerpt(description, context.title) if preview else (description, False)
+    if partial:
+        command = display_command_with(f"{context.kind} view {context.number} --repo {repo} --show description")
+        continuation = [f"Full description · `{command}`"]
     is_issue = context.kind == "issue"
     noun_title = "Issue" if is_issue else "PR"
     description_tag = "description"
@@ -130,11 +154,40 @@ def render_description(context: TimelineContext) -> list[str]:
         f"<{description_tag}>",
         *description.splitlines(),
         f"</{description_tag}>",
-        "",
+        *continuation,
     ]
 
 
-def render_page(page_number: int, context: TimelineContext, page: TimelinePage) -> list[str]:
+type ThreadPositions = dict[str, tuple[int, int]]
+
+
+def render_history(
+    context: TimelineContext,
+    first_page: TimelinePage,
+    last_page: TimelinePage | None,
+    fetch_page: Callable[[int], TimelinePage],
+) -> list[str]:
+    seen: ThreadPositions = {}
+    lines = ["## Timeline", "", *render_page(1, context, first_page, seen)]
+    if last_page is None:
+        return lines
+    pages = [(context.total_pages, last_page)]
+    if context.total_pages > 2 and context.total_count % context.page_size:
+        previous = context.total_pages - 1
+        pages.insert(0, (previous, fetch_page(previous)))
+    gap = render_hidden_gap(context, range(2, pages[0][0]))
+    if gap:
+        lines.extend(["", *gap])
+    for number, page in pages:
+        lines.extend(["", *render_page(number, context, page, seen)])
+    return lines
+
+
+def render_page(
+    page_number: int, context: TimelineContext, page: TimelinePage, seen: ThreadPositions | None = None
+) -> list[str]:
+    if seen is None:
+        seen = {}
     lines = [f"### Page {page_number}/{context.total_pages}"]
     if not page.items:
         lines.append("(no events on this page)")
@@ -143,17 +196,38 @@ def render_page(page_number: int, context: TimelineContext, page: TimelinePage) 
     for index, item in zip(
         _page_indexes(page_number=page_number, context=context, page=page), page.items, strict=False
     ):
-        lines.extend(_render_item(index=index, event=item, context=context, command_group=context.kind))
+        lines.extend(_render_item(index=index, event=item, context=context, command_group=context.kind, seen=seen))
     return lines
 
 
-def render_expand_hints(context: TimelineContext, shown_pages: set[int]) -> list[str]:
-    hidden_pages = [page for page in range(1, context.total_pages + 1) if page not in shown_pages]
-    if not hidden_pages:
-        if context.total_pages == 1:
-            return ["Timeline fits on a single page."]
-        return ["All timeline pages are already shown."]
-    return []
+def render_recent(context: TimelineContext, page: TimelinePage) -> list[str]:
+    """Bound the first read while keeping source IDs and a route to the full history."""
+    lines = [f"## Recent activity (last {len(page.items)} of {page.total_count})"]
+    collapsed = {author.casefold() for author in context.auto_collapse_authors}
+    for event in page.items:
+        label = f"{format_timestamp_utc(event.timestamp)} {event.kind} @{event.actor_login or event.actor}"
+        if event.auto_collapse_kind or event.kind == "push/commit":
+            label += f" {event.source_id}"
+        if event.last_edited_at:
+            label += f" edited {format_timestamp_utc(event.last_edited_at)}"
+        if event.auto_collapse_kind and (event.actor_login or "").casefold() in collapsed:
+            text = "[collapsed]"
+        else:
+            source = event.summary
+            if source.lstrip().startswith("<!--") and event.full_text:
+                source = event.full_text
+            text, clipped = inline_excerpt(source, TIMELINE_PREVIEW_CHARS)
+            if clipped:
+                text += "…"
+            if event.kind.startswith("review/") and text == f"review state: {event.kind[7:]}":
+                text = ""
+        lines.append(f"- {label}" + (f" · {text}" if text else ""))
+    if page.total_count:
+        command = display_command_with(
+            f"{context.kind} view {context.number} --repo {context.owner}/{context.name} --show timeline"
+        )
+        lines.append(f"History · `{command}{_timeline_expand_flags(context)}`")
+    return lines
 
 
 def render_pr_actions(context: TimelineContext, *, include_diff: bool = True, include_manage: bool = True) -> list[str]:
@@ -229,6 +303,7 @@ def render_checks_section(
     checks: CheckResults,
     show_all: bool,
     is_open: bool,
+    head_shown: bool = False,
 ) -> list[str]:
     repo = f"{context.owner}/{context.name}"
     if not is_open and not show_all:
@@ -242,7 +317,7 @@ def render_checks_section(
     visible = items if show_all else [item for item in items if not item.passed]
     hidden_count = max(0, len(items) - len(visible))
     lines = ["## Checks"]
-    if checks.head_oid:
+    if checks.head_oid and not head_shown:
         lines.append(f"Head snapshot: {checks.head_oid}")
     if not is_open:
         lines.append("Historical head checks; current branch requirements are not evaluated.")
@@ -256,7 +331,7 @@ def render_checks_section(
         lines.append("Showing the latest reported run of each workflow/event for this head.")
     if not visible:
         if items:
-            lines.append("All checks passed.")
+            lines.append(f"{len(items)} passed.")
         else:
             lines.append("(no checks found)")
     else:
@@ -273,10 +348,8 @@ def render_checks_section(
                 lines.append("   " + ", ".join(details))
             if item.run_id is not None:
                 if item.job_id is not None:
-                    lines.append(f"   ⏎ details: `gh run view {item.run_id} --job {item.job_id} --repo {repo}`")
                     lines.append(f"   ⏎ logs: `gh run view {item.run_id} --job {item.job_id} --log --repo {repo}`")
                 else:
-                    lines.append(f"   ⏎ details: `gh run view {item.run_id} --repo {repo}`")
                     lines.append(f"   ⏎ logs: `gh run view {item.run_id} --log --repo {repo}`")
             elif item.details_url:
                 lines.append(f"   ⏎ details: `{item.details_url}`")
@@ -284,21 +357,24 @@ def render_checks_section(
         lines.append(
             f"⏎ show only non-passed: `{display_command_with(f'pr checks --pr {context.number} --repo {repo}')}`"
         )
-    elif hidden_count > 0:
+    elif hidden_count > 0 and visible:
         lines.append(
             f"{hidden_count} passed checks hidden. ⏎ show all: `{display_command_with(f'pr checks --pr {context.number} --repo {repo} --all')}`"
         )
-    else:
-        lines.append(f"⏎ show all: `{display_command_with(f'pr checks --pr {context.number} --repo {repo} --all')}`")
-    lines.append("")
     return lines
 
 
 def render_mergeability_section(
-    *, context: TimelineContext, checks: Sequence[CheckItem], requirements_known: bool | None = None
+    *,
+    context: TimelineContext,
+    checks: Sequence[CheckItem],
+    requirements_known: bool | None = None,
+    include_actions: bool = True,
 ) -> list[str]:
     if context.stack:
-        return render_stack_mergeability(context, checks, requirements_known=requirements_known)
+        return render_stack_mergeability(
+            context, checks, requirements_known=requirements_known, include_actions=include_actions
+        )
     if not context.stack_supported:
         return [
             "## Mergeability",
@@ -325,32 +401,32 @@ def render_mergeability_section(
         lines.append("")
         return lines
 
-    merge_state = (context.merge_state_status or "").upper()
-    mergeable = (context.mergeable or "").upper()
+    if context.state == "CLOSED":
+        return [*lines, "Status: Closed without merging"]
+    merge_state = (context.merge_state_status or "UNKNOWN").upper()
+    mergeable = (context.mergeable or "UNKNOWN").upper()
     review_decision = (context.review_decision or "").upper()
 
     blockers: list[str] = []
+    if context.is_draft or merge_state == "DRAFT":
+        blockers.append("Draft pull request.")
+    if merge_state in {"BLOCKED", "BEHIND"}:
+        blockers.append(f"GitHub reports {merge_state}.")
     has_merge_conflict = merge_state == "DIRTY" or mergeable == "CONFLICTING"
     if has_merge_conflict:
         blockers.append("Merge conflicts detected.")
 
-    failed_checks = [
-        item.name for item in checks if not item.passed and ("FAIL" in item.status or "ERROR" in item.status)
-    ]
-    pending_checks = [item.name for item in checks if not item.passed and item.name not in failed_checks]
-    if context.requires_status_checks:
-        if failed_checks:
-            blockers.append(
-                "Required checks may be failing: "
-                + ", ".join(failed_checks[:6])
-                + ("..." if len(failed_checks) > 6 else "")
-            )
-        elif pending_checks:
-            blockers.append(
-                "Required checks may still be pending: "
-                + ", ".join(pending_checks[:6])
-                + ("..." if len(pending_checks) > 6 else "")
-            )
+    required = [item.name for item in checks if item.required is True and not item.passed]
+    if required:
+        blockers.append("Required checks not passed: " + ", ".join(required[:6]) + ("…" if len(required) > 6 else ""))
+    unknown = (
+        context.state != "OPEN"
+        or mergeable != "MERGEABLE"
+        or merge_state not in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+        or bool(
+            context.requires_status_checks and (not checks or any(not c.passed and c.required is None for c in checks))
+        )
+    )
 
     if review_decision == "CHANGES_REQUESTED":
         blockers.append("Changes requested by reviewers.")
@@ -359,16 +435,15 @@ def render_mergeability_section(
 
     if context.requires_approving_reviews and context.required_approving_review_count is not None:
         approved = context.approved_review_count if context.approved_review_count is not None else 0
-        required = context.required_approving_review_count
-        if approved < required:
-            blockers.append(f"Approvals not enough: {approved}/{required}.")
+        minimum = context.required_approving_review_count
+        if approved < minimum:
+            blockers.append(f"Approvals not enough: {approved}/{minimum}.")
 
     if context.requires_code_owner_reviews and review_decision in {"REVIEW_REQUIRED", "CHANGES_REQUESTED", ""}:
         blockers.append("Code owner review may be required but not satisfied.")
 
     if blockers:
         lines.append("Status: Merging is blocked")
-        lines.append("Reasons:")
         for idx, reason in enumerate(blockers, start=1):
             lines.append(f"{idx}. {reason}")
         if has_merge_conflict and context.conflict_files:
@@ -379,13 +454,13 @@ def render_mergeability_section(
             if len(context.conflict_files) > max_show:
                 lines.append(f"- ... {len(context.conflict_files) - max_show} more files")
         elif has_merge_conflict:
-            lines.append(
-                f"⏎ run `{display_command_with(f'pr conflict-files --pr {context.number} --repo {repo}')}` to detect conflicted files"
-            )
+            lines.append(f"⏎ `{display_command_with(f'pr conflict-files --pr {context.number} --repo {repo}')}`")
+    elif unknown:
+        lines.append("Status: Merge readiness is unknown")
     else:
-        lines.append("Status: Merging is allowed")
+        lines.append("Status: No blockers reported")
 
-    if context.state == "OPEN" and not blockers:
+    if include_actions and not blockers and not unknown:
         lines.extend(render_merge_actions(context))
 
     details: list[str] = []
@@ -400,35 +475,47 @@ def render_mergeability_section(
         details.append(f"approvals: {approved}/{context.required_approving_review_count}")
     if details:
         lines.append("Details: " + ", ".join(details))
-    lines.append("")
     return lines
 
 
-def render_hidden_gap(context: TimelineContext, hidden_pages: list[int]) -> list[str]:
+def render_hidden_gap(context: TimelineContext, hidden_pages: Sequence[int]) -> list[str]:
     if not hidden_pages:
         return []
     repo = f"{context.owner}/{context.name}"
     selector_name = "issue" if context.kind == "issue" else "pr"
     timeline_expand_flags = _timeline_expand_flags(context)
+    if context.page_size != DEFAULT_PAGE_SIZE:
+        timeline_expand_flags += f" --page-size {context.page_size}"
     hidden_label = (
         f"Hidden timeline page: {hidden_pages[0]}"
         if len(hidden_pages) == 1
         else f"Hidden timeline pages: {hidden_pages[0]}..{hidden_pages[-1]}"
     )
-    return [
-        "---",
-        hidden_label,
-        *[
-            _render_template(
-                t"- ⏎ `{display_command_with(f'{context.kind} timeline-expand {page} --{selector_name} {context.number} --repo {repo}{timeline_expand_flags}')}`"
-            )
-            for page in hidden_pages
-        ],
-        "---",
-    ]
+    command = display_command_with(
+        f"{context.kind} timeline-expand {hidden_pages[0]} --{selector_name} {context.number} --repo {repo}{timeline_expand_flags}"
+    )
+    return ["---", hidden_label, f"Next · `{command}`", "---"]
 
 
-def _render_item(index: int, event: TimelineEvent, context: TimelineContext, command_group: str) -> list[str]:
+def _review_summary(event: TimelineEvent, index: int, seen: ThreadPositions) -> str:
+    """Share only visible conversations within this invocation, never across reads."""
+    if not event.review_parts:
+        return event.summary
+    parts = []
+    for part in event.review_parts:
+        if part.thread_id and part.thread_id in seen:
+            previous, position = seen[part.thread_id]
+            parts.append(f"- Thread[{part.position}] ↳ event {previous}, thread {position} above")
+        else:
+            if part.thread_id:
+                seen[part.thread_id] = (index, part.position)
+            parts.append(part.text)
+    return "\n".join(parts)
+
+
+def _render_item(
+    index: int, event: TimelineEvent, context: TimelineContext, command_group: str, seen: ThreadPositions
+) -> list[str]:
     timestamp = event.timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
     selector_name = "issue" if command_group == "issue" else "pr"
     filter_flags = _timeline_filter_flags(context)
@@ -436,10 +523,6 @@ def _render_item(index: int, event: TimelineEvent, context: TimelineContext, com
         f"{command_group} details-expand {index} --{selector_name} {context.number} --repo {context.owner}/{context.name}{filter_flags}"
     )
     details_action = f"⏎ run `{details_expand_cmd}`"
-    display_summary = (event.summary or "").replace(
-        "(details body collapsed)",
-        f"(details body collapsed; {details_action})",
-    )
     lines = [f"{index}. [{timestamp}] {event.kind} by @{event.actor}"]
     timeline_window = parse_timeline_window(after=context.timeline_after, before=context.timeline_before)
     if event.last_edited_at is not None:
@@ -475,9 +558,14 @@ def _render_item(index: int, event: TimelineEvent, context: TimelineContext, com
                 f"   ⏎ run `{display_command_with(f'pr review-expand {event.source_id} --pr {context.number} --repo {repo}')}` for full review"
             )
             return lines
+    display_summary = _review_summary(event, index, seen).replace(
+        "(details body collapsed)",
+        f"(details body collapsed; {details_action})",
+    )
+    if event.auto_collapse_kind and not event.is_truncated and not event.editable_comment_id:
+        lines[0] += f" {event.source_id}"
     if event.kind == "comment":
-        lines.append("   Comment:")
-        lines.extend(_indented_tag_block("comment", display_summary, indent="   "))
+        lines.extend(f"   > {line}" for line in display_summary.splitlines())
         if event.reactions_summary:
             lines.append(f"   Reactions: {event.reactions_summary}")
         if event.editable_comment_id:
@@ -544,15 +632,6 @@ def _text_stats(text: str) -> tuple[int, int]:
     if not text:
         return 0, 0
     return len(text.splitlines()), len(text)
-
-
-def _render_template(template: Template) -> str:
-    rendered: list[str] = []
-    for index, segment in enumerate(template.strings):
-        rendered.append(segment)
-        if index < len(template.interpolations):
-            rendered.append(str(template.interpolations[index].value))
-    return "".join(rendered)
 
 
 def _page_indexes(page_number: int, context: TimelineContext, page: TimelinePage) -> tuple[int, ...]:

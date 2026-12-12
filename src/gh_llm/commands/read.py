@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from gh_llm.connections import Node
+    from gh_llm.threads import ThreadIndex
 
 _SUBJECT = "pullRequest{number headRefOid repository{nameWithOwner}}"
 _BODY = "url createdAt lastEditedAt author{login} body isMinimized minimizedReason reactionGroups{content users{totalCount}}"
@@ -190,6 +191,39 @@ def load_threads(ref: PullRequestRef, head: str, ids: Iterable[str]) -> dict[str
     return result
 
 
+def expand_thread_paths(
+    ref: PullRequestRef,
+    index: ThreadIndex,
+    paths: list[str],
+    *,
+    show_minimized: bool,
+    show_details: bool,
+    collapse_authors: tuple[str, ...],
+) -> dict[str, list[str]]:
+    """Replace matching previews with the discussion, without changing the index's scope."""
+    selected = {row.id: row for row in index.threads if row.location.path in paths}
+    loaded = load_threads(ref, index.head, selected)
+    expanded = {}
+    for key, row in selected.items():
+        thread, messages = loaded[key]
+        if (
+            thread.get("isResolved") is not row.resolved
+            or Location.parse(thread) != row.location
+            or len(messages) != row.comments
+            or (row.root and row.root.id != messages[0]["id"])
+            or (row.latest and row.latest.id != messages[-1]["id"])
+        ):
+            raise RuntimeError("discussion changed during path expansion, retry the read")
+        expanded[key] = _thread_lines(
+            thread,
+            messages,
+            show_minimized=show_minimized,
+            show_details=show_details,
+            collapse_authors=collapse_authors,
+        )
+    return expanded
+
+
 def _thread_batch(ids: tuple[str, ...]) -> list[Node]:
     if len(ids) == 1:
         return [api.read_node(ids[0], "PullRequestReviewThread", _THREAD)]
@@ -205,7 +239,7 @@ def _thread_batch(ids: tuple[str, ...]) -> list[Node]:
     return nodes
 
 
-def _message(node: Node, *, anchor: bool = False) -> list[str]:
+def _message(node: Node, *, anchor: bool = False) -> tuple[str, str]:
     author = api._get_login(node.get("author"))
     timestamp = node.get("submittedAt") or node.get("createdAt")
     label = f"{node['id']} @{author} {timestamp}"
@@ -221,10 +255,17 @@ def _message(node: Node, *, anchor: bool = False) -> list[str]:
         label += f" [minimized {node.get('minimizedReason') or ''}]"
     if reactions := api._format_reactions(node.get("reactionGroups")):
         label += f" {reactions}"
-    return [label, str(node.get("body") or "")]
+    return label, str(node.get("body") or "")
 
 
-def _thread_lines(thread: Node, comments: list[Node]) -> list[str]:
+def _thread_lines(
+    thread: Node,
+    comments: list[Node],
+    *,
+    show_minimized: bool = True,
+    show_details: bool = True,
+    collapse_authors: tuple[str, ...] = (),
+) -> list[str]:
     if not isinstance(thread.get("isResolved"), bool):
         raise RuntimeError("missing review thread resolution")
     status = "resolved" if thread["isResolved"] else "unresolved"
@@ -232,10 +273,17 @@ def _thread_lines(thread: Node, comments: list[Node]) -> list[str]:
     if comments and (diff := comments[0].get("diffHunk")):
         lines.extend(["~~~diff", str(diff), "~~~"])
     last_review = None
+    collapsed = {author.casefold() for author in collapse_authors}
     for comment in comments:
         review = api._as_dict_optional(comment.get("pullRequestReview"))
         if review and review.get("id") != last_review:
             last_review = review.get("id")
             lines.append(f"review {last_review}")
-        lines += _message(comment, anchor=True)
+        label, body = _message(comment, anchor=True)
+        author = api._get_login(comment.get("author")).casefold()
+        if (comment.get("isMinimized") and not show_minimized) or author in collapsed:
+            body = "[collapsed]"
+        elif not show_details:
+            body, _ = api._collapse_details_blocks(body)
+        lines.extend([label, body])
     return lines

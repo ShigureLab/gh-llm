@@ -150,6 +150,13 @@ class PageInfo:
 
 
 @dataclass(frozen=True)
+class ReviewPart:
+    text: str
+    thread_id: str | None = None
+    position: int = 0
+
+
+@dataclass(frozen=True)
 class TimelineEvent:
     timestamp: datetime
     kind: str
@@ -169,6 +176,7 @@ class TimelineEvent:
     auto_collapse_kind: str | None = None
     last_edited_at: datetime | None = None
     thread_comment_edit_timestamps: tuple[datetime, ...] = ()
+    review_parts: tuple[ReviewPart, ...] = ()
 
 
 @dataclass(frozen=True)

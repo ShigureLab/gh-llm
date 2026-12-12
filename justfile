@@ -12,8 +12,11 @@ fmt:
   prettier --write '**/*.md'
 
 lint:
-  uv run ty check --error-on-warning src/gh_llm tests
+  uv run ty check --error-on-warning src/gh_llm tests evals
   uv run ruff check .
+
+eval *args:
+  uv run --no-project --python 3.14 --with tiktoken==0.12.0 python -m evals --tokens --strict {{args}}
 
 fmt-docs:
   prettier --write '**/*.md'

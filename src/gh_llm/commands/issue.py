@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from gh_llm.commands.options import (
@@ -11,6 +11,7 @@ from gh_llm.commands.options import (
     raise_unknown_option_value,
     resolve_file_or_inline_text,
     resolve_subject,
+    use_overview,
 )
 from gh_llm.github_api import GitHubClient
 from gh_llm.pager import DEFAULT_PAGE_SIZE, TimelinePager, build_context_from_meta
@@ -18,12 +19,13 @@ from gh_llm.render import (
     render_comment_node_detail,
     render_description,
     render_event_detail_blocks,
-    render_expand_hints,
     render_frontmatter,
     render_header,
-    render_hidden_gap,
+    render_history,
     render_issue_actions,
+    render_overview_header,
     render_page,
+    render_recent,
 )
 
 if TYPE_CHECKING:
@@ -41,7 +43,7 @@ class _ShowOptions:
     meta: bool = True
     description: bool = True
     timeline: bool = True
-    actions: bool = True
+    actions: bool = False
 
 
 def register_issue_parser(subparsers: Any) -> None:
@@ -50,11 +52,11 @@ def register_issue_parser(subparsers: Any) -> None:
 
     view_parser = issue_subparsers.add_parser(
         "view",
-        help="show issue overview with timeline and actions",
+        help="inspect an issue and its recent activity",
     )
     view_parser.add_argument("issue", nargs="?", help="Issue number/url")
     view_parser.add_argument("--repo", help="repository in OWNER/REPO format")
-    view_parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE, help="timeline entries per page")
+    view_parser.add_argument("--page-size", type=int, help="open paged history with this many events per page")
     view_parser.add_argument(
         "--show",
         action="append",
@@ -84,6 +86,7 @@ def register_issue_parser(subparsers: Any) -> None:
     )
     add_timeline_window_arguments(timeline_expand_parser)
     add_auto_collapse_author_argument(timeline_expand_parser)
+    timeline_expand_parser.add_argument("--actions", action="store_true", help="include inline action templates")
     timeline_expand_parser.set_defaults(handler=cmd_issue_timeline_expand)
 
     details_expand_parser = issue_subparsers.add_parser(
@@ -117,23 +120,27 @@ def register_issue_parser(subparsers: Any) -> None:
 
 
 def cmd_issue_view(args: Any) -> int:
-    page_size = int(args.page_size)
+    page_size = DEFAULT_PAGE_SIZE if args.page_size is None else int(args.page_size)
     expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
     show = _parse_show_options(raw_values=list(getattr(args, "show", [])))
     timeline_window = _resolve_timeline_window(args)
     auto_collapse_authors = _resolve_auto_collapse_authors(args)
-    client = GitHubClient()
+    overview = use_overview(args, timeline_window)
+    if overview:
+        show = replace(show, timeline=False)
+    client = GitHubClient(include_actions=show.actions)
     pager = TimelinePager(client)
 
     meta = _resolve_issue_meta(client=client, args=args)
     context = build_context_from_meta(
         meta=meta,
         page_size=page_size,
+        fetched_at=pager.fetched_at,
         auto_collapse_authors=auto_collapse_authors,
     )
     first_page: TimelinePage | None = None
     last_page: TimelinePage | None = None
-    shown_pages: set[int] = set()
+    recent = client.fetch_timeline_backward(meta.ref, DEFAULT_PAGE_SIZE, None, kind="issue") if overview else None
 
     if show.timeline:
         context, first_page, last_page = pager.build_initial(
@@ -144,7 +151,6 @@ def cmd_issue_view(args: Any) -> int:
             show_details_blocks=expand.details,
             auto_collapse_authors=auto_collapse_authors,
         )
-        shown_pages.add(1)
 
     wrote_output = False
 
@@ -159,47 +165,28 @@ def cmd_issue_view(args: Any) -> int:
         wrote_output = True
 
     if show.meta:
-        print_block(render_frontmatter(context))
+        print_block(render_overview_header(meta, context.fetched_at) if overview else render_frontmatter(context))
     if show.description:
-        print_block(render_description(context))
+        print_block(render_description(context, preview=overview))
+    if recent:
+        print_block(render_recent(context, recent))
     if show.timeline:
         assert first_page is not None
-        print_block(["## Timeline"])
-        print_block(render_page(1, context, first_page))
-
-    if show.timeline and last_page is not None:
-        trailing_pages: list[tuple[int, TimelinePage]] = []
-        include_previous = context.total_pages > 2 and context.total_count % context.page_size != 0
-        if include_previous:
-            previous_page_number = context.total_pages - 1
-            previous_page = pager.fetch_page(
-                meta=meta,
-                context=context,
-                page=previous_page_number,
-                show_minimized_details=expand.minimized,
-                show_details_blocks=expand.details,
+        print_block(
+            render_history(
+                context,
+                first_page,
+                last_page,
+                lambda page: pager.fetch_page(
+                    meta,
+                    context,
+                    page,
+                    show_minimized_details=expand.minimized,
+                    show_details_blocks=expand.details,
+                ),
             )
-            trailing_pages.append((previous_page_number, previous_page))
-            shown_pages.add(previous_page_number)
+        )
 
-        trailing_pages.append((context.total_pages, last_page))
-        shown_pages.add(context.total_pages)
-
-        first_trailing_page = min(page_number for page_number, _ in trailing_pages)
-        hidden_start = 2
-        hidden_end = first_trailing_page - 1
-        hidden_pages = list(range(hidden_start, hidden_end + 1)) if hidden_start <= hidden_end else []
-        print_block(render_hidden_gap(context, hidden_pages))
-        if hidden_pages:
-            print()
-        for index, (page_number, page_data) in enumerate(trailing_pages):
-            if index > 0:
-                print()
-            for line in render_page(page_number, context, page_data):
-                print(line)
-
-    if show.timeline:
-        print_block(render_expand_hints(context, shown_pages))
     if show.actions:
         print_block(render_issue_actions(context))
 
@@ -207,7 +194,7 @@ def cmd_issue_view(args: Any) -> int:
 
 
 def cmd_issue_timeline_expand(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=args.actions)
     pager = TimelinePager(client)
     expand = _parse_expand_options(raw_values=list(getattr(args, "expand", [])))
     timeline_window = _resolve_timeline_window(args)
@@ -233,7 +220,7 @@ def cmd_issue_timeline_expand(args: Any) -> int:
 
 
 def cmd_issue_details_expand(args: Any) -> int:
-    client = GitHubClient()
+    client = GitHubClient(include_actions=False)
     pager = TimelinePager(client)
     context, meta = _resolve_context_and_meta(
         client=client,

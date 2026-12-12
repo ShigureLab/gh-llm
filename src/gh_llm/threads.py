@@ -1,16 +1,16 @@
 """Independent, paginated review-thread inventory for PR inspection."""
 
-import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 from gh_llm import github_api as api, pager
 from gh_llm.connections import collect_nodes
 from gh_llm.invocation import display_command_with
-from gh_llm.models import PullRequestRef
+from gh_llm.previews import THREAD_PREVIEW_CHARS, inline_excerpt
 
 if TYPE_CHECKING:
     from gh_llm.connections import Node
+    from gh_llm.models import PullRequestRef
 
 
 THREAD_FIELDS = """
@@ -38,23 +38,6 @@ query($owner:String!,$name:String!,$number:Int!,$after:String){
   }
 }
 """
-_REPO = r"([\w.-]+)/([\w.-]+)"
-_PR_URL = re.compile(rf"https://github\.com/{_REPO}/pull/([1-9][0-9]*)/?")
-
-
-def explicit_ref(selector: str | None, repo: str | None) -> PullRequestRef | None:
-    """A fully qualified selector needs no checkout or separate metadata query."""
-    if match := _PR_URL.fullmatch(selector or ""):
-        owner, name, number = match.groups()
-        if repo and f"{owner}/{name}".casefold() != repo.casefold():
-            raise RuntimeError("PR URL does not match --repo")
-        return PullRequestRef(owner, name, int(number))
-    if repo and selector and re.fullmatch(r"[1-9][0-9]*", selector):
-        match = re.fullmatch(_REPO, repo)
-        if not match:
-            raise RuntimeError("expected --repo OWNER/REPO")
-        return PullRequestRef(*match.groups(), int(selector))
-    return None
 
 
 def fetch_thread_nodes(ref: PullRequestRef, fields: str, *, expected_head: str | None = None) -> tuple[str, list[Node]]:
@@ -180,21 +163,30 @@ class ThreadIndex:
     def to_dict(self) -> Node:
         return {"schema": "gh-llm.threads.v1", **asdict(self)}
 
-    def render(self, *, standalone: bool) -> list[str]:
+    def render(
+        self, *, standalone: bool, expanded: dict[str, list[str]] | None = None, paths: tuple[str, ...] = ()
+    ) -> list[str]:
         lines = []
         if standalone:
             lines.append(f"{self.repo}#{self.number} head {self.head} fetched_at {self.fetched_at}")
         lines.append(
             f"## Review threads ({self.unresolved} unresolved / {self.total} total, {len(self.threads)} shown)"
         )
+        if paths:
+            visible = {row.location.path for row in self.threads}
+            lines.extend(f"No shown threads on {path}" for path in dict.fromkeys(paths) if path not in visible)
         for row in self.threads:
+            if expanded and row.id in expanded:
+                header, *body = expanded[row.id]
+                lines.extend([f"#{header}", *body])
+                continue
             status = " [resolved]" if row.resolved else ""
             lines.append(f"- {row.id}{status} {row.location} ({row.comments})")
             if row.root:
                 lines.append(f"  {row.root}")
             if row.latest:
                 lines.append(f"  ↳ {row.latest}")
-        if self.threads:
+        if self.threads and (not expanded or len(expanded) < len(self.threads)):
             lines.append(display_command_with("read <PRRT_id>"))
         return lines
 
@@ -228,16 +220,15 @@ def fetch_thread_index(
         text = "" if hidden else str(comment.get("body") or "")
         if not show_details:
             text, _ = api._collapse_details_blocks(text)
-        text = " ".join(text.split())
-        text = re.sub(r"^!\[([^\]]*)\]\([^)]+\)\s*", r"[\1] ", text)
+        text, truncated = inline_excerpt(text, THREAD_PREVIEW_CHARS)
         return Preview(
             str(comment["id"]),
             str(comment["url"]),
             author,
             str(comment["createdAt"]),
             api._as_optional_str(comment.get("lastEditedAt")),
-            text[:110],
-            len(text) > 110,
+            text,
+            truncated,
             hidden,
         )
 

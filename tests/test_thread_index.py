@@ -7,9 +7,10 @@ import pytest
 from evals.replay import Replay
 from evals.tasks import HEAD, REPO
 from gh_llm import cli
+from gh_llm.commands.options import explicit_ref
 from gh_llm.connections import collect_nodes
 from gh_llm.models import PullRequestRef
-from gh_llm.threads import explicit_ref, fetch_thread_index
+from gh_llm.threads import fetch_thread_index
 
 ARGS = ["pr", "view", "20", "--repo", REPO, "--show", "threads"]
 REF = PullRequestRef("demo", "reader", 20)

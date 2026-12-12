@@ -187,7 +187,8 @@ def stack() -> Node:
 
 
 class Replay:
-    def __init__(self, scene: str) -> None:
+    def __init__(self, scene: str, *, viewer: str = "alice") -> None:
+        self.viewer = viewer
         self.calls: list[str] = []
         self.scene = scene
         self.events = history(scene)
@@ -236,7 +237,7 @@ class Replay:
             params = dict(arg.split("=", 1) for arg in cmd[3:] if "=" in arg)
             payload = self.graphql(params.pop("query"), params)
         elif cmd == ["gh", "api", "user"]:
-            payload = {"login": "alice"}
+            payload = {"login": self.viewer}
         elif cmd[:3] in (["gh", "pr", "view"], ["gh", "issue", "view"]):
             data = self.pr if cmd[1] == "pr" else self.issue
             payload = {key: data.get(key) for key in cmd[cmd.index("--json") + 1].split(",")}
@@ -277,6 +278,10 @@ class Replay:
             return {"data": {"repository": {"ref": None}}}
         pr = self.pr.copy()
         issue = self.issue.copy()
+        if "labels(" in query:
+            pr["labels"] = requested_page(query, params, "labels", pr["labels"])
+        if "headRef{" in query:
+            pr["headRef"] = None if pr["merged"] else {"name": pr["headRefName"]}
         if "timelineItems(" in query:
             target = issue if "issue(number:" in query else pr
             total = {"overlap": 12, "history": 94}.get(self.scene, len(self.events))

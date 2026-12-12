@@ -1,10 +1,11 @@
+import re
 import sys
 from datetime import UTC, datetime
 from difflib import get_close_matches
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from gh_llm.models import TimelineWindow
+from gh_llm.models import PullRequestRef, TimelineWindow
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,6 +39,17 @@ def add_timeline_window_arguments(parser: Any) -> None:
     parser.add_argument(
         "--before",
         help="only include timeline events strictly before this ISO 8601 / RFC3339 timestamp",
+    )
+
+
+def use_overview(args: Any, window: TimelineWindow) -> bool:
+    """An explicit history option selects the full timeline renderer."""
+    return not (
+        args.show
+        or (args.expand and not getattr(args, "expand_path", None))
+        or window.active
+        or args.page_size is not None
+        or getattr(args, "diff_hunk_lines", None) is not None
     )
 
 
@@ -120,6 +132,25 @@ def resolve_file_or_inline_text(
     if text is None:
         return default
     return str(text)
+
+
+_REPO = r"([\w.-]+)/([\w.-]+)"
+_PR_URL = re.compile(rf"https://github\.com/{_REPO}/pull/([1-9][0-9]*)/?")
+
+
+def explicit_ref(selector: str | None, repo: str | None) -> PullRequestRef | None:
+    """A fully qualified selector needs no checkout or separate metadata query."""
+    if match := _PR_URL.fullmatch(selector or ""):
+        owner, name, number = match.groups()
+        if repo and f"{owner}/{name}".casefold() != repo.casefold():
+            raise RuntimeError("PR URL does not match --repo")
+        return PullRequestRef(owner, name, int(number))
+    if repo and selector and re.fullmatch(r"[1-9][0-9]*", selector):
+        match = re.fullmatch(_REPO, repo)
+        if not match:
+            raise RuntimeError("expected --repo OWNER/REPO")
+        return PullRequestRef(*match.groups(), int(selector))
+    return None
 
 
 def resolve_subject[T](

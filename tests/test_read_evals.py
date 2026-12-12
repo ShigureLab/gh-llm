@@ -2,6 +2,7 @@ from dataclasses import replace
 
 import pytest
 
+from evals.__main__ import comparison_summary
 from evals.replay import Replay
 from evals.runner import Result, compare, measure, validate
 from evals.tasks import PR, TASKS, Task
@@ -15,6 +16,7 @@ def test_task_names_are_unique() -> None:
 @pytest.mark.parametrize("task", TASKS, ids=lambda t: t.name)
 def test_replay_measures_the_entire_route(task: Task) -> None:
     actual, trace = measure(task)
+    assert not actual.errors, (actual.errors, trace[:1500])
     assert actual.turns == len(task.commands)
     assert actual.gh_calls > 0
     assert actual.utf8 == len(trace.encode())
@@ -86,6 +88,22 @@ def test_no_cheap_credit_for_dropped_evidence_or_more_round_trips() -> None:
     assert not compare(ref, incomplete, strict=True)
     task = Task("test", "test", "small", (), ("good",), ("bad",), ("unique",))
     assert len(validate(task, "bad unique unique")) == 3
+
+
+def test_repaired_tasks_do_not_distort_aggregate_savings() -> None:
+    ref = Result([], 1, 2, 100, 30)
+    old = {"ok": ref, "broken": replace(ref, errors=["lost reply"])}
+    new = {"ok": replace(ref, tokens=15), "broken": replace(ref, tokens=9999)}
+    summary = "\n".join(comparison_summary(new, old))
+    assert "Newly complete: 1" in summary and "-50.0%" in summary and "9999" not in summary
+
+
+def test_report_also_shows_the_typical_task_and_handles_free_reads() -> None:
+    ref = Result([], 1, 0, 100, 100)
+    old = {"large": replace(ref, tokens=1000), "one": ref, "two": ref}
+    new = dict.fromkeys(old, ref)
+    summary = "\n".join(comparison_summary(new, old))
+    assert "-75.0%  median  +0.0%  lower on 1/3" in summary and "n/a" in summary
 
 
 def test_replay_rejects_mutations_and_unknown_processes() -> None:

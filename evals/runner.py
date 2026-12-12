@@ -40,12 +40,14 @@ def measure(
     task: Task,
     *,
     legacy: bool = False,
+    replay: Replay | None = None,
     count_tokens: Callable[[str], int] | None = None,
 ) -> tuple[Result, str]:
     from gh_llm import cli, pager
 
     commands = task.legacy_commands if legacy and task.legacy_commands else task.commands
-    replay = Replay(task.scene)
+    if replay is None:
+        replay = Replay(task.scene)
     errors = []
     outputs = []
     parts = []
@@ -80,6 +82,9 @@ def measure(
     ), trace
 
 
+METRICS = ("turns", "gh_calls", "utf8", "tokens")
+
+
 def compare(current: Result, baseline: Result, *, strict: bool) -> list[str]:
     if current.errors:
         if strict or current.errors != baseline.errors:
@@ -88,13 +93,10 @@ def compare(current: Result, baseline: Result, *, strict: bool) -> list[str]:
     if baseline.errors:
         # An incomplete transcript isn't a valid cost target.
         return []
-    metrics = ["turns", "gh_calls", "utf8"]
-    if current.tokens is not None:
-        if baseline.tokens is None:
-            raise ValueError("baseline is missing token counts")
-        metrics.append("tokens")
+    if current.tokens is not None and baseline.tokens is None:
+        raise ValueError("baseline is missing token counts")
     return [
         f"{key} {getattr(baseline, key)} → {getattr(current, key)}"
-        for key in metrics
-        if getattr(current, key) > getattr(baseline, key)
+        for key in METRICS
+        if getattr(current, key) is not None and getattr(current, key) > getattr(baseline, key)
     ]
