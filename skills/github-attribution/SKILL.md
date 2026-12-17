@@ -1,19 +1,21 @@
 ---
 name: github-attribution
-description: Attribute coding-agent participation on GitHub commits, PR descriptions, issue or PR comments, and inline review replies with verified agent and model identity.
+description: ALWAYS load and apply before running git commit (including --amend), gh pr create, gh pr edit, gh pr comment, gh issue comment, or any gh-llm write, review, or reply command—even when another commit or PR workflow skill is already active. Adds verified Co-authored-by commit trailers and right-aligned GitHub HTML attribution footers with the active agent and model identity.
 metadata:
    primary-tools:
+      - git
       - gh
       - gh-llm
 ---
 
 # GitHub Attribution
 
-Distinguish coding-agent participation from human work on GitHub. Attribute only the commits, pull requests, and comments that the agent actually helped author or post. Leave purely human-authored GitHub actions unattributed.
+Apply this skill as a cross-cutting pre-publish gate on every `git commit` (including `--amend`) and every GitHub write (`gh` or `gh-llm`) that the agent participated in—even when another commit, review, or PR workflow skill is already driving the task. Leave purely human-authored commits, PRs, and comments unattributed.
 
 ## Ground rules
 
 - Follow repository or community attribution policies first. In communities that prohibit agent-drafted replies in issue or review discussions, let the human write the reply and attach agent output only in explicitly permitted cases.
+- Apply to local `git commit` as well as remote GitHub operations; do not skip attribution just because `gh` is not invoked.
 - Prefer local `gh` / `gh-llm` over remote GitHub connectors unless the user explicitly asks otherwise, so every commit, PR description, and comment can be verified before publishing.
 - Verify the active model for the current turn before inserting it. Never guess, copy an example string, or carry over a model from an earlier turn.
 - If the active model cannot be confirmed or resolves only to a generic router such as `auto`, keep the agent name and omit the model and parentheses (for example, `This PR is co-authored with Codex`).
@@ -51,21 +53,24 @@ Place the HTML footer at the end of the Markdown body after a blank line. This a
 
 ## Resolve agent and model
 
-Identify the active coding-agent runtime and read its matching reference to obtain the `Co-authored-by:` identity and verify the current-turn model (including reasoning or thinking effort when recorded). Extract only the model identifier—never print or publish raw session logs.
+For `git commit`, append the matching `Co-authored-by:` trailer directly from the table below—no extra file read is required. For PR descriptions, comments, and review replies, read the matching reference to verify the current-turn model (including reasoning or thinking effort when recorded). Extract only the model identifier—never print or publish raw session logs.
 
-- [Antigravity](references/antigravity.md) — `Antigravity <antigravity@google.com>` and `transcript.jsonl` lookup via `ANTIGRAVITY_CONVERSATION_ID`.
-- [Claude Code](references/claude-code.md) — `Claude <noreply@anthropic.com>` and active session/config model checks.
-- [Codex](references/codex.md) — `Codex <noreply@openai.com>`, `turn_context` lookup via `CODEX_THREAD_ID`, and avoiding the Codex GitHub connector.
-- [Copilot](references/copilot.md) — `Copilot <223556219+Copilot@users.noreply.github.com>` and active model verification.
-- [Cursor](references/cursor.md) — `Cursor <cursoragent@cursor.com>` and `Auto`-mode fallback.
-- [OpenCode](references/opencode.md) — `OpenCode <noreply@opencode.ai>` and active provider/model verification.
-- [Other agents](references/generic.md) — Template for Windsurf, Aider, and other coding agents.
+| Agent        | Commit trailer                                                         | Model lookup reference                                 |
+| ------------ | ---------------------------------------------------------------------- | ------------------------------------------------------ |
+| Antigravity  | `Co-authored-by: Antigravity <antigravity@google.com>`                 | [references/antigravity.md](references/antigravity.md) |
+| Claude Code  | `Co-authored-by: Claude <noreply@anthropic.com>`                       | [references/claude-code.md](references/claude-code.md) |
+| Codex        | `Co-authored-by: Codex <noreply@openai.com>`                           | [references/codex.md](references/codex.md)             |
+| Copilot      | `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>` | [references/copilot.md](references/copilot.md)         |
+| Cursor       | `Co-authored-by: Cursor <cursoragent@cursor.com>`                      | [references/cursor.md](references/cursor.md)           |
+| OpenCode     | `Co-authored-by: OpenCode <noreply@opencode.ai>`                       | [references/opencode.md](references/opencode.md)       |
+| Other agents | `Co-authored-by: <Agent> <<agent-email>>`                              | [references/generic.md](references/generic.md)         |
 
 ## Pre-publish check
 
-Before running `git commit`, `gh pr create`, `gh pr edit`, `gh issue comment`, `gh pr comment`, or `gh-llm` write commands:
+Before running `git commit`, `git commit --amend`, `gh pr create`, `gh pr edit`, `gh issue comment`, `gh pr comment`, or `gh-llm` write commands:
 
 1. Confirm the agent actually participated in this operation.
-2. Confirm the model identifier comes from the current turn, or omit `(<model>)` cleanly.
-3. Confirm existing co-authors are preserved and no duplicate trailer or footer is added.
-4. Confirm no raw transcript excerpts, local absolute paths, or secrets were included.
+2. For commits, verify the matching `Co-authored-by:` trailer is present at the end of the message.
+3. For PRs, comments, and reviews, confirm the model identifier comes from the current turn, or omit `(<model>)` cleanly.
+4. Confirm existing co-authors are preserved and no duplicate trailer or footer is added.
+5. Confirm no raw transcript excerpts, local absolute paths, or secrets were included.

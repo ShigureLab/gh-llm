@@ -65,6 +65,12 @@ npx skills add https://github.com/ShigureLab/gh-llm --skill github-conversation
 npx skills add https://github.com/ShigureLab/gh-llm --skill github-attribution
 ```
 
+Because skills load on demand, adding a one-line reminder to your global agent instructions (such as `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, or `~/.gemini/AGENTS.md`) ensures attribution is not skipped during long sessions:
+
+```markdown
+Before any `git commit` or GitHub PR, issue, comment, or review write, always apply the `github-attribution` skill.
+```
+
 ## Quick Start
 
 ### Read by ID or link
