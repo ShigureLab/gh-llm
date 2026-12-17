@@ -56,7 +56,7 @@ The extension entrypoint forwards to local repository path via `uv run --project
 This repository ships two skills under `skills/`:
 
 - [github-conversation](skills/github-conversation/SKILL.md) — Read PRs, issues, discussions, and review threads, handle feedback, publish PRs, and merge stacks with `gh-llm`. Use the entire skill directory with the matching CLI version.
-- [github-attribution](skills/github-attribution/SKILL.md) — Attribute coding-agent participation on GitHub commits, PR descriptions, and comments across Antigravity, Claude Code, Codex, Cursor, OpenCode, and other agents.
+- [github-attribution](skills/github-attribution/SKILL.md) — Attribute coding-agent participation on GitHub commits, PR descriptions, and comments across Antigravity, Claude Code, Codex, Copilot, Cursor, OpenCode, and other agents.
 
 For the default branch, install one or both with the skills CLI:
 

@@ -1,6 +1,6 @@
 # Other Coding Agents
 
-Use this fallback template for Windsurf, Aider, GitHub Copilot Coding Agent, or any other coding agent that does not have a dedicated reference file in this directory.
+Use this fallback template for Windsurf, Aider, or any other coding agent that does not have a dedicated reference file in this directory.
 
 ## Identity
 

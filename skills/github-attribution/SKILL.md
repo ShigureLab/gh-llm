@@ -56,9 +56,10 @@ Identify the active coding-agent runtime and read its matching reference to obta
 - [Antigravity](references/antigravity.md) — `Antigravity <antigravity@google.com>` and `transcript.jsonl` lookup via `ANTIGRAVITY_CONVERSATION_ID`.
 - [Claude Code](references/claude-code.md) — `Claude <noreply@anthropic.com>` and active session/config model checks.
 - [Codex](references/codex.md) — `Codex <noreply@openai.com>`, `turn_context` lookup via `CODEX_THREAD_ID`, and avoiding the Codex GitHub connector.
+- [Copilot](references/copilot.md) — `Copilot <223556219+Copilot@users.noreply.github.com>` and active model verification.
 - [Cursor](references/cursor.md) — `Cursor <cursoragent@cursor.com>` and `Auto`-mode fallback.
 - [OpenCode](references/opencode.md) — `OpenCode <noreply@opencode.ai>` and active provider/model verification.
-- [Other agents](references/generic.md) — Template for Windsurf, Aider, Copilot Coding Agent, and other coding agents.
+- [Other agents](references/generic.md) — Template for Windsurf, Aider, and other coding agents.
 
 ## Pre-publish check
 
