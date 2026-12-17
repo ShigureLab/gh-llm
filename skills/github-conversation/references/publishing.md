@@ -32,6 +32,8 @@ For unfamiliar repositories, use `gh-llm repo preflight --repo "$repo"` to find 
 
 For an issue, include the expected and actual behavior, minimal reproduction, environment and relevant logs or links. Ask for material missing details. Link duplicates to the canonical issue and keep its status update current.
 
+For long walkthroughs, before-and-after visual comparisons, benchmarks, interactive HTML reports, evolving implementation plans or curated reference links, prefer [PR or issue artifacts](artifacts.md) over long PR/issue bodies or repeated comments. Keep the concise summary and artifact link in the description or conversation, and redact secrets, local paths, internal URLs and PII before publishing.
+
 ## Reactions
 
 When authorized and acknowledgment adds value, react to the specific item. Use `THUMBS_UP` for agreement, `HEART` for thanks, `HOORAY` for a milestone and `EYES` for active investigation. Skip your own messages and existing reactions. On automatic follow-ups with no new evidence, decision, request or change of status, make no public update. Use text for answers, disagreements and verified closure. Formal approval or change requests require a review.
@@ -74,4 +76,4 @@ repo_id=$(gh api "repos/$upload_repo" --jq '.id') &&
   printf '\n![Review diagram](%s)\n' "$url" >> reply.md
 ```
 
-Match the MIME type to the file. Reuse the URL on retries. Publish to the original discussion and verify [attachment visibility](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files) after posting.
+Match the MIME type to the file. Reuse the URL on retries. Redact sensitive tabs, URLs, credentials, local paths and user data from images before uploading. For multi-screenshot comparisons, demo recordings or structured reports on a PR or issue, prefer [artifacts](artifacts.md) with `--attach`. Publish to the original discussion and verify [attachment visibility](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files) after posting.
