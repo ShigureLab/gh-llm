@@ -51,12 +51,18 @@ gh llm --help
 The extension entrypoint forwards to local repository path via `uv run --project <extension_repo_path> gh-llm ...`.
 `gh llm ...` and `gh-llm ...` are equivalent command surfaces.
 
-## Install Skill
+## Install Skills
 
-The [conversation skill](skills/github-conversation/SKILL.md) includes references for reviews, publishing and merging. Use the entire skill directory with the matching CLI version. For the default branch, install it with the skills CLI.
+This repository ships two skills under `skills/`:
+
+- [github-conversation](skills/github-conversation/SKILL.md) — Read PRs, issues, discussions, and review threads, handle feedback, publish PRs, and merge stacks with `gh-llm`. Use the entire skill directory with the matching CLI version.
+- [github-attribution](skills/github-attribution/SKILL.md) — Attribute coding-agent participation on GitHub commits, PR descriptions, and comments across Antigravity, Claude Code, Codex, Copilot, Cursor, OpenCode, and other agents.
+
+For the default branch, install one or both with the skills CLI:
 
 ```bash
 npx skills add https://github.com/ShigureLab/gh-llm --skill github-conversation
+npx skills add https://github.com/ShigureLab/gh-llm --skill github-attribution
 ```
 
 ## Quick Start
