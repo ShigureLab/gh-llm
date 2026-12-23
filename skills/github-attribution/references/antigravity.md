@@ -7,11 +7,11 @@
 
 ## Footers
 
-PR description:
+If the current turn reports `model=gemini-4-neon-xhigh`, keep the entire ID. The `-xhigh` suffix already records the reasoning tier.
 
 ```markdown
 <div align="right">
-    <sup>This PR is co-authored with Antigravity (<model>)</sup>
+    <sup>This PR is co-authored with Antigravity (gemini-4-neon-xhigh)</sup>
 </div>
 ```
 
@@ -19,13 +19,13 @@ Comment or inline review reply (use `assisted by` for human-led comments with ag
 
 ```markdown
 <div align="right">
-    <sup>This comment is assisted by Antigravity (<model>)</sup>
+    <sup>This comment is assisted by Antigravity (gemini-4-neon-xhigh)</sup>
 </div>
 ```
 
 ## Resolve current-turn model
 
-Before publishing, extract the last non-empty `model` value from `MODEL` records in the current turn of the session transcript (retaining the reasoning tier when present). Output only the model identifier—never print transcript contents:
+Before publishing, run this lookup for the active conversation. It reads the last non-empty `model` from `MODEL` records since the latest `USER_INPUT`. Never print transcript contents.
 
 ```sh
 if [ -n "$ANTIGRAVITY_CONVERSATION_ID" ]; then
@@ -43,6 +43,6 @@ fi
 
 ## Fallback and constraints
 
-- If the command produces no output or returns `auto`, keep `Antigravity` and omit the model and parentheses (for example, `This PR is co-authored with Antigravity`).
+- If the conversation ID or transcript is unavailable, or the command returns nothing or `auto`, check whether the runtime explicitly identifies the current turn's model and tier. Use `This PR is co-authored with Antigravity` only if the model still cannot be verified.
 - Do not guess, copy an example model name, or reuse a model from a previous turn.
 - Use local `gh` / `gh-llm` for GitHub operations unless the user explicitly asks otherwise.

@@ -7,11 +7,11 @@
 
 ## Footers
 
-PR description:
+If the current turn records `payload.model=gpt-6.3-astra` and `payload.effort=xhigh`, include both values in the same parentheses.
 
 ```markdown
 <div align="right">
-    <sup>This PR is co-authored with Codex (<model>)</sup>
+    <sup>This PR is co-authored with Codex (gpt-6.3-astra xhigh)</sup>
 </div>
 ```
 
@@ -19,7 +19,7 @@ Comment or inline review reply (use `assisted by` for human-led comments with ag
 
 ```markdown
 <div align="right">
-    <sup>This comment is assisted by Codex (<model>)</sup>
+    <sup>This comment is assisted by Codex (gpt-6.3-astra xhigh)</sup>
 </div>
 ```
 
@@ -29,7 +29,7 @@ Before publishing, verify the active model and reasoning effort for the current 
 
 1. Use `$CODEX_THREAD_ID` to locate the active session log under `$HOME/.codex/sessions/`.
 2. Inspect the current turn's `turn_context` event and extract only `payload.model` and `payload.effort`. Never print raw conversation content.
-3. Combine the model identifier with the reasoning effort when `payload.effort` is non-empty.
+3. Append `payload.effort` after a space when present. If it is empty or absent, keep the verified model ID alone.
 
 ## Fallback and constraints
 

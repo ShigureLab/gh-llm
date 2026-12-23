@@ -25,7 +25,7 @@ Comment or inline review reply (use `assisted by` for human-led comments with ag
 
 ## Resolve current-turn model
 
-Before publishing, verify the active model ID for the current turn (including thinking or effort tier if configured) from the active runtime context, `--model` flag, `ANTHROPIC_MODEL` environment variable, or effective `~/.claude/settings.json` configuration. Extract only the model identifier—never print session logs.
+Before publishing, verify the active model ID and any configured thinking or effort tier for the current turn from the active runtime context, `--model` flag, `ANTHROPIC_MODEL` environment variable, or effective `~/.claude/settings.json` configuration. Include both verified values in `<model>`. Never print session logs.
 
 ## Fallback and constraints
 
